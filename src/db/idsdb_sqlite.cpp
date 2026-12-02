@@ -8,6 +8,9 @@
 #include <fstream>
 #include <iostream>
 
+// v6 修正 HV 来源误跨结构符标注；旧缓存需连同派生索引重新生成。
+static constexpr const char* kHVCacheVersion = "6";
+
 class SQLiteStatement {
 public:
     SQLiteStatement(sqlite3* database, const char* sql) {
@@ -189,7 +192,7 @@ bool IDSdatabase::LoadSqliteDatabase(const std::string& filename) {
         ok = false;
     }
     const bool hasPrivateGlyphTable = schemaVersion == "6" || schemaVersion == "7" || schemaVersion == "8";
-    const bool rebuildHVCache = hvCacheVersion != "5";
+    const bool rebuildHVCache = hvCacheVersion != kHVCacheVersion;
 
     if(ok) {
         _rawIDSDB.clear();
@@ -391,7 +394,15 @@ bool IDSdatabase::LoadSqliteDatabase(const std::string& filename) {
     return ok;
 }
 
+bool IDSdatabase::CheckDatabaseWriteAllowed() {
+    if(_queryReadDepth == 0) return true;
+    if(_activePreparedProfile) ++_activePreparedProfile->databaseWriteAttempts;
+    _lastError = "Database writes are not allowed while querying or preparing in-memory views.";
+    return false;
+}
+
 bool IDSdatabase::UpgradeComponentIndexSqlite(const std::string& filename, bool hasLegacyIndex) {
+    if(!CheckDatabaseWriteAllowed()) return false;
     sqlite3* database = nullptr;
     if(sqlite3_open_v2(filename.c_str(), &database, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
         if(database != nullptr) sqlite3_close(database);
@@ -475,6 +486,7 @@ bool IDSdatabase::UpgradeComponentIndexSqlite(const std::string& filename, bool 
 }
 
 bool IDSdatabase::SaveSqliteDatabase(const std::string& filename) {
+    if(!CheckDatabaseWriteAllowed()) return false;
     if(!_directComponentIndexReady) BuildDirectComponentIndex();
     // sqlite3_open_v2(...CREATE) 会在失败路径留下空文件。已有有效数据库
     // 保存失败时应由事务回滚；没有有效旧库时则清理这个半成品。
@@ -593,7 +605,7 @@ bool IDSdatabase::SaveSqliteDatabase(const std::string& filename) {
         };
         if(ok) ok = insertMetadata("format", DatabaseFormatName(_format));
         if(ok) ok = insertMetadata("schema_version", "8");
-        if(ok) ok = insertMetadata("hv_cache_version", "5");
+        if(ok) ok = insertMetadata("hv_cache_version", kHVCacheVersion);
         if(ok) ok = insertMetadata("component_index_version", kComponentIndexVersion);
 
         std::unordered_map<std::string, sqlite3_int64> glyphIds;
@@ -761,6 +773,7 @@ bool IDSdatabase::SaveSqliteDatabase(const std::string& filename) {
 }
 
 bool IDSdatabase::SaveStrokeCountCache(const std::string& filename) {
+    if(!CheckDatabaseWriteAllowed()) return false;
     sqlite3* database = nullptr;
     if(sqlite3_open_v2(filename.c_str(), &database, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
         if(database != nullptr) sqlite3_close(database);
@@ -974,6 +987,7 @@ bool IDSdatabase::LoadUnifiableSqlite(const std::string& filename) {
 
 
 bool IDSdatabase::SaveUnifiableSqlite(const std::string& filename) {
+    if(!CheckDatabaseWriteAllowed()) return false;
     sqlite3* database = nullptr;
     if(sqlite3_open_v2(filename.c_str(), &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
         if(database != nullptr) sqlite3_close(database);

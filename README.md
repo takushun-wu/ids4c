@@ -54,6 +54,8 @@ Unification is performed during query preprocessing. The resulting equivalent ex
 
 The complete description of the specialized query syntax is in [docs/query-syntax.md](docs/query-syntax.md). The document covers `<search>`, `<any>`, `<except>`, stroke and residue conditions, variables, Unicode escapes, U+1F504 replacement queries, and the ▥/▤ structure extensions.
 
+The [IDS equivalence reference](docs/equal.md) (Chinese) describes directional structural rules, conditions, and cache limitations.
+
 ## Project Layout
 
 ```text

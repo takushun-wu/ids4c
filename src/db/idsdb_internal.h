@@ -14,6 +14,16 @@
 // 仅供 src/db 内部文件共享的辅助函数和构建器。
 IDSImportReader MakeTextIDSReader(const std::string& filename, IDSdbFormat dbformat);
 
+inline bool IsCurveStrokeFragment(const std::string& stroke) {
+    return stroke == u8"\u25DC" || stroke == u8"\u25DD" || stroke == u8"\u25DE" || stroke == u8"\u25DF";
+}
+
+inline bool HasStrokeSequenceWildcard(Stroke* stroke) {
+    for(const auto& part: stroke->GetStroke())
+        if(part.stroke == "*" || part.stroke == "%") return true;
+    return false;
+}
+
 // FNV-1a 64-bit is deterministic across processes. The exact IDS text remains
 // the collision guard, so the hash is only an index and never the equality test.
 inline uint64_t IDSExpressionHash(const std::string& expression) {
@@ -200,6 +210,18 @@ inline Pattern* AsPattern(IDS* ids) {
 
 inline SearchParam* AsSearchParam(IDS* ids) {
     return (SearchParam*)ids;
+}
+
+inline bool IsResidueCountQuery(IDS* ids) {
+    return IsSearchParam(ids) && AsSearchParam(ids)->GetParam() == SPARAM_RESIDUE_STROKE_COUNT;
+}
+
+inline bool IsWildcard(IDS* ids) {
+    return IsSearchParam(ids) && AsSearchParam(ids)->GetParam() == SPARAM_QUESTIONMARK;
+}
+
+inline bool IsCJKSingleStroke(uint32_t codepoint) {
+    return codepoint >= 0x31C0 && codepoint <= 0x31E5;
 }
 
 inline SearchExpression* AsSearchExpression(IDS* ids) {

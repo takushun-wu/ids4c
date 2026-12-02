@@ -40,6 +40,41 @@ namespace {
         return HasIdeograph(database.Search(terms), expectedCharacter);
     }
 
+    bool IsValidCandidatePath(IDSdatabase& db, const std::string& expression, const std::string& path) {
+        IDSOwner current = ParseIDSOwned(expression);
+        if(!current || path.empty() || path.front() != '/') return false;
+        if(path == "/") return true;
+        size_t position = 0;
+        while(position < path.size()) {
+            const bool child = path.compare(position, 7, "/child[") == 0;
+            const bool definition = path.compare(position, 5, ".ids[") == 0;
+            if(!child && !definition) return false;
+            const size_t first = position + (child ? 7 : 5), end = path.find(']', first);
+            if(end == std::string::npos) return false;
+            const std::string index = path.substr(first, end - first);
+            const size_t colon = index.find(':');
+            try {
+                const size_t begin = static_cast<size_t>(std::stoul(index.substr(0, colon)));
+                if(child) {
+                    if(current->GetType() != IDS_PATTERN) return false;
+                    const auto& children = static_cast<Pattern*>(current.get())->GetpIDSRef();
+                    const size_t last = colon == std::string::npos ? begin + 1
+                        : static_cast<size_t>(std::stoul(index.substr(colon + 1)));
+                    if(begin >= last || last > children.size()) return false;
+                    if(last - begin > 1) return end + 1 == path.size();
+                    current = children[begin]->Clone();
+                } else {
+                    if(colon != std::string::npos || current->GetType() != IDS_IDEOGRAPH) return false;
+                    IDSOwnerList definitions = db.GetIDSOwned(*static_cast<Ideograph*>(current.get()));
+                    if(begin >= definitions.size()) return false;
+                    current = std::move(definitions[begin]);
+                }
+            } catch(const std::exception&) { return false; }
+            position = end + 1;
+        }
+        return true;
+    }
+
 } // namespace
 
 int main() {
@@ -164,6 +199,11 @@ int main() {
             ExpectMatch(disambiguationDatabase, u8"㇯[1]王一", u8"干") ||
             !ExpectMatch(disambiguationDatabase, u8"㇯[2]王一", u8"干"))
             return Fail("Indexed subtraction did not follow nested 王 strokes in visual order.");
+        IDSOwner directSubtract = ParseIDSOwned(u8"㇯[1]王一");
+        if(directSubtract == nullptr ||
+            !HasIdeograph(disambiguationDatabase.Match(directSubtract.get()), u8"工") ||
+            HasIdeograph(disambiguationDatabase.Match(directSubtract.get()), u8"干"))
+            return Fail("Direct Match did not preserve subtraction preprocessing.");
         if(!ExpectMatch(disambiguationDatabase, u8"㇯日一", u8"口") ||
             ExpectMatch(disambiguationDatabase, u8"㇯[1]日一", u8"口"))
             return Fail("Subtraction crossed a stroke-chain boundary or retained a source-only unique label.");
@@ -268,10 +308,40 @@ int main() {
             source << internal.leftGlyph << '\t' << internal.left << '\n';
             source << internal.middleGlyph << '\t' << internal.middle << '\n';
         }
+        for(size_t index = 0; index < 8; ++index) {
+            const InternalCase& internal = internalCases[index];
+            if(internal.vertical != nullptr)
+                source << Ideograph(uint32_t(0xE300 + index)).toString() << '\t' << internal.vertical << '\n';
+            if(internal.horizontal != nullptr)
+                source << Ideograph(uint32_t(0xE310 + index)).toString() << '\t' << internal.horizontal << '\n';
+        }
         source << u8"\uE250\t⿸甲⿱乙丙\n";
         source << u8"\uE251\t⿵[1]⿵甲乙丙\n";
         source << u8"\uE254\t⿵甲⿱乙丙\n";
         source << u8"屎\t⿸尸米\n";
+        source << u8"开\t⿻丌一\t⿱一廾\n";
+        source << u8"𢆰\t⿱一幺\n";
+        source << u8"幺\t⿸𠃋厶\n";
+        source << u8"㕃\t⿸厂开\n";
+        source << u8"㕄\t⿸厂𢆰\n";
+        source << u8"厌\t⿸厂犬\n";
+        source << u8"厣\t⿸厌甲\n";
+        source << u8"𠩂\t⿸厂去\n";
+        source << u8"盍\t⿱去皿\n";
+        source << u8"㕎\t⿸厂盍\t⿸𠩂皿\n";
+        source << u8"今\t⿱亽𠃍\n";
+        source << u8"㕂\t⿸厂今\n";
+        source << u8"\uE320\t⿸甲⿱甲乙\n";
+        source << u8"\uE321\t⿸甲⿱乙甲\n";
+        source << u8"\uE330\t⿸⿸丁中丙\n";
+        source << u8"\uE331\t⿸⿸丁中t丙\n";
+        source << u8"\uE333\t⿸⿸甲甲乙\n";
+        source << u8"\uE334\t⿸⿸甲乙乙\n";
+        const char* inferenceDirections[] = {u8"⿸", u8"⿹", u8"⿺", u8"⿽", u8"⿵", u8"⿶", u8"⿷", u8"⿼"};
+        for(size_t index = 0; index < 8; ++index)
+            source << Ideograph(uint32_t(0xE340 + index)).toString() << '\t' << inferenceDirections[index]
+                   << inferenceDirections[index] << u8"丁申丙\n";
+        source << u8"\uE2B0\t⿸厂⿸甲乙\n";
         source << u8"娄\t⿱米女\n";
         source << u8"\uE252\t⿸屎女\n";
         source << u8"\uE253\t⿵⿵[1]甲乙丙\n";
@@ -309,12 +379,16 @@ int main() {
                 for(size_t glyphIndex = 0; glyphIndex < 3; ++glyphIndex) {
                     const char* expression = layout.expressions[queryIndex];
                     const char* glyph = layout.glyphs[glyphIndex];
-                    if(!ExpectMatch(enclosureDatabase, expression, glyph) ||
+                    const bool inverseDefault = queryIndex == 0 && glyphIndex == 2 &&
+                        (&layout == &layoutCases[0] || &layout == &layoutCases[2]);
+                    const bool expected = queryIndex == glyphIndex || (queryIndex != 0 && glyphIndex == 0) ||
+                        inverseDefault;
+                    if(ExpectMatch(enclosureDatabase, expression, glyph) != expected ||
                         ExpectMatchWithOptions(enclosureDatabase, expression, strictEnclosure, glyph) !=
                             (queryIndex == glyphIndex))
                         return Fail("A corner-layout approximation lost its direction or strict-mode boundary.");
                     const std::string search = std::string("<search=") + expression + ">";
-                    if(!ExpectMatch(enclosureDatabase, search.c_str(), glyph) ||
+                    if(ExpectMatch(enclosureDatabase, search.c_str(), glyph) != expected ||
                         ExpectMatchWithOptions(enclosureDatabase, search.c_str(), strictEnclosure, glyph) !=
                             (queryIndex == glyphIndex))
                         return Fail("Search did not honor the corner-layout strict-mode boundary.");
@@ -394,45 +468,794 @@ int main() {
         if(ExpectMatch(enclosureDatabase, u8"⿱甲⿵乙丙", u8"\uE230") ||
             ExpectMatch(enclosureDatabase, u8"⿵⿱甲乙丙", u8"\uE230"))
             return Fail("A positioned enclosure matched an unpositioned query.");
-        for(const InternalCase& internal: internalCases) {
-            if(!ExpectMatch(enclosureDatabase, internal.middle, internal.leftGlyph) ||
-                !ExpectMatch(enclosureDatabase, internal.left, internal.middleGlyph) ||
-                !ExpectMatchWithOptions(enclosureDatabase, internal.middle, strictEnclosure, internal.leftGlyph) ||
-                !ExpectMatchWithOptions(enclosureDatabase, internal.left, strictEnclosure, internal.middleGlyph))
-                return Fail("An exact internal enclosure reassociation did not match.");
-            for(const char* query: {internal.vertical, internal.horizontal})
-                if(query != nullptr) {
-                    if(!ExpectMatch(enclosureDatabase, query, internal.leftGlyph) ||
-                        !ExpectMatch(enclosureDatabase, query, internal.middleGlyph) ||
-                        ExpectMatchWithOptions(enclosureDatabase, query, strictEnclosure, internal.leftGlyph) ||
-                        ExpectMatchWithOptions(enclosureDatabase, query, strictEnclosure, internal.middleGlyph))
-                        return Fail("A directional internal enclosure relaxation did not match.");
-                    const std::string searchQuery = std::string("<search=") + query + ">";
-                    if(!ExpectMatch(enclosureDatabase, searchQuery.c_str(), internal.leftGlyph) ||
-                        !ExpectMatch(enclosureDatabase, searchQuery.c_str(), internal.middleGlyph))
-                        return Fail("Component search missed an internally reassociated enclosure.");
+        for(size_t index = 0; index < 8; ++index) {
+            const InternalCase& internal = internalCases[index];
+            const std::string verticalGlyph = Ideograph(uint32_t(0xE300 + index)).toString();
+            const std::string horizontalGlyph = Ideograph(uint32_t(0xE310 + index)).toString();
+            const char* expressions[] = {internal.left, internal.middle, internal.vertical, internal.horizontal};
+            const char* glyphs[] = {internal.leftGlyph, internal.middleGlyph, verticalGlyph.c_str(), horizontalGlyph.c_str()};
+            for(size_t queryIndex = 0; queryIndex < 4; ++queryIndex) {
+                if(expressions[queryIndex] == nullptr) continue;
+                for(size_t glyphIndex = 0; glyphIndex < 4; ++glyphIndex) {
+                    if(expressions[glyphIndex] == nullptr) continue;
+                    const size_t preferred = index < 2 || index == 4 || index == 5 ? 2 : 3;
+                    const bool expected = queryIndex == glyphIndex ||
+                        (queryIndex == 0 && (glyphIndex == 1 || glyphIndex == preferred)) ||
+                        (glyphIndex == 0 && (queryIndex == 1 || queryIndex == preferred));
+                    const bool strictExpected = queryIndex == glyphIndex;
+                    if(ExpectMatch(enclosureDatabase, expressions[queryIndex], glyphs[glyphIndex]) != expected ||
+                        ExpectMatchWithOptions(enclosureDatabase, expressions[queryIndex], strictEnclosure,
+                            glyphs[glyphIndex]) != strictExpected)
+                        return Fail("Internal enclosure inference reversed an implication or unified different premises.");
+                    const std::string search = std::string("<search=") + expressions[queryIndex] + ">";
+                    if(ExpectMatch(enclosureDatabase, search.c_str(), glyphs[glyphIndex]) != expected)
+                        return Fail("Component search did not follow internal enclosure implication direction.");
                 }
+            }
+            const char* wrongHorizontal[] = {
+                u8"⿸⿸甲丙乙", u8"⿹⿹甲丙乙", u8"⿺⿺甲丙乙", u8"⿽⿽甲丙乙"};
+            if(index < 4 && ExpectMatch(enclosureDatabase, wrongHorizontal[index], verticalGlyph.c_str()))
+                return Fail("Internal enclosure inference exchanged distinct B/C components.");
         }
+        if(ExpectMatch(enclosureDatabase, u8"⿸厂⿸⬚⬚", u8"㕃") ||
+            ExpectMatch(enclosureDatabase, u8"⿸厂⿸⬚⬚", u8"㕎") ||
+            ExpectMatch(enclosureDatabase, u8"⿸厂⿸⬚⬚", u8"厣") ||
+            ExpectMatchWithOptions(enclosureDatabase, u8"⿸厂⿸⬚⬚", strictEnclosure, u8"㕎") ||
+            ExpectMatch(enclosureDatabase, u8"<search=⿸厂⿸⬚⬚>", u8"㕎") ||
+            ExpectMatch(enclosureDatabase, u8"⿸厂⿱⬚⬚", u8"\uE2B0"))
+            return Fail("Internal enclosure inference matched a premise from its conclusion.");
+        if(!ExpectMatch(enclosureDatabase, u8"⿸⿸厂⬚⬚", u8"㕂") ||
+            !ExpectMatch(enclosureDatabase, u8"⿸⿸厂⬚⬚", u8"㕎") ||
+            ExpectMatchWithOptions(enclosureDatabase, u8"⿸⿸厂⬚⬚", strictEnclosure, u8"㕂"))
+            return Fail("Left-nested query did not find its vertical-layout premise.");
+        if(!ExpectMatch(enclosureDatabase, u8"⿸⿸<var=a><var=a>乙", u8"\uE320") ||
+            ExpectMatch(enclosureDatabase, u8"⿸⿸<var=a><var=a>乙", u8"\uE321"))
+            return Fail("Directed internal inference lost repeated-variable binding or component order.");
+        IDSOwner leftNestedQuery = ParseIDSOwned(u8"⿸⿸厂⬚⬚");
+        const auto leftNestedDetails = enclosureDatabase.MatchDetailed(leftNestedQuery.get());
+        const auto inferred = std::find_if(leftNestedDetails.begin(), leftNestedDetails.end(),
+            [](const IDSMatchDetail& detail) { return detail.glyph == Ideograph(u8"㕂"); });
+        if(inferred == leftNestedDetails.end() || inferred->matchPaths.size() < 3 ||
+            std::any_of(inferred->matchPaths.begin(), inferred->matchPaths.end(),
+                [](const IDSMatchPath& path) { return path.queryPath == "/"; }))
+            return Fail("Directed inference did not trace the individual premise components.");
+        IDSOwner nestedEnclosureQuery = ParseIDSOwned(u8"⿸厂⿸⬚⬚");
+        const auto nestedEnclosureDetails = enclosureDatabase.MatchDetailed(nestedEnclosureQuery.get());
+        const auto actualNestedEnclosure = std::find_if(nestedEnclosureDetails.begin(), nestedEnclosureDetails.end(),
+            [](const IDSMatchDetail& detail) { return detail.glyph == Ideograph(u8"\uE2B0"); });
+        if(actualNestedEnclosure == nestedEnclosureDetails.end() || actualNestedEnclosure->matchPaths.empty() ||
+            std::all_of(actualNestedEnclosure->matchPaths.begin(), actualNestedEnclosure->matchPaths.end(),
+                [](const IDSMatchPath& path) { return path.path.empty() || path.path == "/"; }))
+            return Fail("An actual nested enclosure lost its detailed child paths.");
+        if(!ExpectMatch(enclosureDatabase, u8"⿸厂⿱⬚⬚", u8"㕎"))
+            return Fail("The actual vertical inner arrangement no longer matched its explicit structure query.");
+        const auto promotedEnclosure = std::find_if(nestedEnclosureDetails.begin(), nestedEnclosureDetails.end(),
+            [](const IDSMatchDetail& detail) { return detail.glyph == Ideograph(u8"㕄"); });
+        if(!ExpectMatchWithOptions(enclosureDatabase, u8"⿸厂⿸⬚⬚", strictEnclosure, u8"㕄") ||
+            promotedEnclosure == nestedEnclosureDetails.end() || promotedEnclosure->matchPaths.size() < 3 ||
+            std::none_of(promotedEnclosure->matchPaths.begin(), promotedEnclosure->matchPaths.end(),
+                [](const IDSMatchPath& path) { return path.queryPath == "/child[1]/child[1]"; }))
+            return Fail("An exact promoted enclosure did not trace its original inner component.");
+        IDSOwner anchoredYanQuery = ParseIDSOwned(u8"⿸⿸厂犬甲");
+        const auto anchoredYanDetails = enclosureDatabase.MatchDetailed(anchoredYanQuery.get());
+        const auto nestedYan = std::find_if(anchoredYanDetails.begin(), anchoredYanDetails.end(),
+            [](const IDSMatchDetail& detail) { return detail.glyph == Ideograph(u8"厣"); });
+        if(nestedYan == anchoredYanDetails.end() || nestedYan->matchPaths.size() < 2 ||
+            std::none_of(nestedYan->matchPaths.begin(), nestedYan->matchPaths.end(),
+                [](const IDSMatchPath& path) { return path.path == "/child[0].ids[0]"; }))
+            return Fail("An exact internal enclosure reassociation did not trace the original component.");
         if(!ExpectMatch(enclosureDatabase, u8"⿸⿸甲乙丙", u8"\uE250") ||
             !ExpectMatch(enclosureDatabase, u8"⿵⿵甲乙丙", u8"\uE254"))
-            return Fail("An internal enclosure relaxation failed in the reverse direction.");
+            return Fail("A left-nested query failed to find its arrangement premise.");
         if(ExpectMatch(enclosureDatabase, u8"⿵甲⿱乙丙", u8"\uE251") ||
             ExpectMatch(enclosureDatabase, u8"⿵甲⿱乙丙", u8"\uE253"))
             return Fail("An internal enclosure relaxation ignored its position.");
-        if(!ExpectMatch(enclosureDatabase, u8"⿸尸⿱米女", u8"\uE252"))
-            return Fail("An encoded enclosing component did not expand for internal reassociation.");
+        if(!ExpectMatch(enclosureDatabase, u8"⿸尸⿱米女", u8"\uE252") ||
+            !ExpectMatch(enclosureDatabase, u8"⿸厂⿱⬚⬚", u8"厣"))
+            return Fail("The default inner layout did not match a left-nested candidate.");
         for(const char* glyph: {u8"𨸅", u8"𨸆", u8"𬮠"})
             if(!ExpectMatch(enclosureDatabase, u8"⿵闩⬚", glyph) ||
                 !ExpectMatch(enclosureDatabase, u8"<search=⿵闩⬚>", glyph))
-                return Fail("The enclosing component 闩 did not match its expanded form.");
+                return Fail("An encoded left-nested query failed to find its arrangement premise.");
         if(!ExpectMatch(enclosureDatabase, u8"⿵闵⬚", u8"𫔳") ||
             !ExpectMatch(enclosureDatabase, u8"<search=⿵闵⬚>", u8"𫔳"))
-            return Fail("A moved component lost its ordinary suffix-insensitive glyph match.");
-        if(ExpectMatch(enclosureDatabase, u8"⿵⿵门\uE260t⬚", u8"\uE255"))
-            return Fail("Internal enclosure matching ignored a single-stroke suffix.");
+            return Fail("Ordinary component suffix matching was lost during directed inference.");
+        if(!ExpectMatch(enclosureDatabase, u8"⿵⿵门\uE260t⬚", u8"\uE255"))
+            return Fail("Structural same-base suffix equivalence was lost in enclosure matching.");
+        if(!ExpectMatch(enclosureDatabase, u8"⿸丁⿱中丙", u8"\uE330") ||
+            ExpectMatchWithOptions(enclosureDatabase, u8"⿸丁⿱中丙", strictEnclosure, u8"\uE330") ||
+            ExpectMatch(enclosureDatabase, u8"⿸丁⿸中丙", u8"\uE330") ||
+            ExpectMatch(enclosureDatabase, u8"⿸丁⿰中丙", u8"\uE330"))
+            return Fail("Unknown enclosure capability did not retain only the default inner axis.");
+        if(!ExpectMatch(enclosureDatabase, u8"⿸<var=a>⿱<var=a>乙", u8"\uE333") ||
+            ExpectMatch(enclosureDatabase, u8"⿸<var=a>⿱<var=a>乙", u8"\uE334"))
+            return Fail("Default inner layout lost repeated-variable bindings.");
+        auto replaceEvidence = [&](const char* expression) {
+            IDSImportReader reader = [=](const IDSImportRecordCallback& emit, std::string&) {
+                if(expression == nullptr) return true;
+                IDSImportRecord record;
+                record.glyphs = {u8"\uE332"};
+                record.expression = record.ids = expression;
+                return emit(record);
+            };
+            return enclosureDatabase.ReimportPrivateDB(reader) == 0;
+        };
+        if(!replaceEvidence(u8"⿹中己") || ExpectMatch(enclosureDatabase, u8"⿸丁⿸中丙", u8"\uE330") ||
+            !replaceEvidence(u8"⿸[1]中己") || ExpectMatch(enclosureDatabase, u8"⿸丁⿸中丙", u8"\uE330") ||
+            !replaceEvidence(u8"⿸中己") || !ExpectMatch(enclosureDatabase, u8"⿸丁⿸中丙", u8"\uE330") ||
+            ExpectMatch(enclosureDatabase, u8"⿸丁⿸中t丙", u8"\uE331") ||
+            ExpectMatchWithOptions(enclosureDatabase, u8"⿸丁⿸中丙", strictEnclosure, u8"\uE330") ||
+            !ExpectMatch(enclosureDatabase, u8"<search=⿸丁⿸中丙>", u8"\uE330"))
+            return Fail("Conditional enclosure reversal ignored its direction, position, suffix or strict mode.");
+        IDSOwner conditionalQuery = ParseIDSOwned(u8"⿸丁⿸中丙");
+        const auto conditionalDetails = enclosureDatabase.MatchDetailed(conditionalQuery.get());
+        const auto conditional = std::find_if(conditionalDetails.begin(), conditionalDetails.end(),
+            [](const IDSMatchDetail& detail) { return detail.glyph == Ideograph(u8"\uE330"); });
+        if(conditional == conditionalDetails.end() || conditional->matchPaths.size() < 3 ||
+            std::any_of(conditional->matchPaths.begin(), conditional->matchPaths.end(),
+                [](const IDSMatchPath& path) { return path.path == "/"; }))
+            return Fail("Conditional enclosure reversal did not preserve actual component paths.");
+        {
+            IDSdatabase reloaded("enclosure-reassociation");
+            if(!ExpectMatch(reloaded, u8"⿸丁⿸中丙", u8"\uE330"))
+                return Fail("Enclosure capability was not rebuilt after SQLite reload.");
+        }
+        if(!replaceEvidence(u8"己")) {
+            std::cerr << enclosureDatabase.GetLastError() << std::endl;
+            return Fail("Replacing private enclosure evidence failed.");
+        }
+        if(ExpectMatch(enclosureDatabase, u8"⿸丁⿸中丙", u8"\uE330"))
+            return Fail("Removing private evidence did not revoke conditional enclosure reversal.");
+        const char* directions[] = {u8"⿸", u8"⿹", u8"⿺", u8"⿽", u8"⿵", u8"⿶", u8"⿷", u8"⿼"};
+        for(size_t evidence = 0; evidence < 8; ++evidence) {
+            const std::string proof = std::string(directions[evidence]) + u8"申己";
+            if(!replaceEvidence(proof.c_str())) return Fail("Could not replace directional enclosure evidence.");
+            for(size_t direction = 0; direction < 8; ++direction) {
+                const std::string prefix = std::string(directions[direction]) + u8"丁";
+                const std::string nested = prefix + directions[direction] + u8"申丙";
+                const bool vertical = direction < 2 || direction == 4 || direction == 5;
+                const bool reverse = direction == 3 || direction == 5 || direction == 7;
+                const std::string axis = vertical ? u8"⿱" : u8"⿰";
+                const std::string ordered = reverse ? u8"丙申" : u8"申丙";
+                const std::string preferredQuery = prefix + axis + ordered;
+                const std::string glyph = Ideograph(uint32_t(0xE340 + direction)).toString();
+                if(ExpectMatch(enclosureDatabase, nested.c_str(), glyph.c_str()) != (direction == evidence) ||
+                    !ExpectMatch(enclosureDatabase, preferredQuery.c_str(), glyph.c_str()) ||
+                    ExpectMatchWithOptions(enclosureDatabase, preferredQuery.c_str(), strictEnclosure, glyph.c_str()))
+                    return Fail("Default axes or conditional capability leaked between enclosure directions.");
+            }
+        }
     }
     std::remove("db/enclosure-reassociation.dat");
     std::remove("db/enclosure-reassociation.sqlite");
+
+    // 两边包围：正向组合保留，逆向严格选择实例分支或默认的交叉轴布局。
+    {
+        const char* ordinary[] = {u8"⿱甲⿰乙丙", u8"⿰甲⿱乙丙", u8"⿱甲⿰丙乙", u8"⿰⿱甲丙乙",
+            u8"⿱⿰甲丙乙", u8"⿰甲⿱丙乙", u8"⿱⿰丙甲乙", u8"⿰⿱丙甲乙"};
+        const char* directions[] = {u8"⿸", u8"⿸", u8"⿹", u8"⿹", u8"⿺", u8"⿺", u8"⿽", u8"⿽"};
+        const char* remainders[] = {u8"乙", u8"乙", u8"乙", u8"甲", u8"甲", u8"乙", u8"甲", u8"甲"};
+        std::remove("db/corner-decomposition.sqlite");
+        {
+            std::ofstream source("db/corner-decomposition.dat");
+            for(size_t i = 0; i < 8; ++i) {
+                const char* axis = i % 2 == 0 ? u8"⿱" : u8"⿰";
+                const std::string wrapper = Ideograph(uint32_t(0xEC80 + i)).toString();
+                source << Ideograph(uint32_t(0xEC00 + i)).toString() << '\t' << cornerCases[i].enclosure << '\n';
+                source << wrapper << '\t' << axis << u8"甲乙\n";
+                source << Ideograph(uint32_t(0xEC10 + i)).toString() << '\t' << directions[i] << wrapper << u8"丙\n";
+                source << Ideograph(uint32_t(0xEC20 + i)).toString() << '\t' << axis << cornerCases[i].enclosure << u8"丁\n";
+            }
+            source << u8"\uECC0\t⿸⿱甲乙\U000E0100丙\n\uECC1\t⿸⿱甲乙t丙\n";
+            source << u8"\uECC2\t⿸⿰甲乙⿱丁戊\n\uECC3\t⿸⿰甲乙己\n己\t⿱丁戊\n";
+            source << u8"\uECC4\t⿸▤[申=0:2](甲乙)丙\n\uECC5\t⿸[1]⿱甲乙丙\n";
+            source << u8"\uECC6\t⿸⿱甲甲丙\n";
+        }
+        {
+            IDSdatabase db("corner-decomposition");
+            if(db.ImportDB("db/corner-decomposition.dat") != 0)
+                return Fail("Could not import conditional corner-decomposition cases.");
+            IDSqueryOptions strict;
+            strict.strictEnclosureMatch = true;
+            auto verify = [&](size_t i, bool hasInstance) {
+                const std::string glyph = Ideograph(uint32_t(0xEC00 + i)).toString();
+                const std::string named = Ideograph(uint32_t(0xEC10 + i)).toString();
+                const std::string parent = Ideograph(uint32_t(0xEC20 + i)).toString();
+                const char* axis = i % 2 == 0 ? u8"⿱" : u8"⿰";
+                const char* queries[] = {cornerCases[i].regrouped, ordinary[i]};
+                for(size_t branch = 0; branch < 2; ++branch) {
+                    const bool expected = branch == 0 ? hasInstance : !hasInstance;
+                    const bool strictExpected = branch == 0 && hasInstance;
+                    const std::string search = std::string("<search=") + queries[branch] + ">";
+                    const std::string parentQuery = std::string(axis) + queries[branch] + u8"丁";
+                    if(ExpectMatch(db, queries[branch], glyph.c_str()) != expected ||
+                        ExpectMatch(db, queries[branch], named.c_str()) != expected ||
+                        ExpectMatchWithOptions(db, queries[branch], strict, glyph.c_str()) != strictExpected ||
+                        ExpectMatch(db, search.c_str(), glyph.c_str()) != expected ||
+                        ExpectMatch(db, parentQuery.c_str(), parent.c_str()) != expected ||
+                        ExpectMatchWithOptions(db, parentQuery.c_str(), strict, parent.c_str()) != strictExpected) {
+                        std::cerr << "corner rule=" << i << " branch=" << branch << " evidence=" << hasInstance << std::endl;
+                        return false;
+                    }
+                }
+                std::string wildcard = cornerCases[i].regrouped;
+                wildcard.replace(wildcard.find(remainders[i]), std::string(remainders[i]).size(), u8"⬚");
+                if(ExpectMatch(db, wildcard.c_str(), glyph.c_str()) != hasInstance) return false;
+                IDSOwner query = ParseIDSOwned(hasInstance ? cornerCases[i].regrouped : ordinary[i]);
+                const auto details = db.MatchDetailed(query.get());
+                const auto found = std::find_if(details.begin(), details.end(), [&](const IDSMatchDetail& detail) {
+                    return detail.glyph == Ideograph(named);
+                });
+                return found != details.end() && found->matchPaths.size() >= 3 &&
+                    std::none_of(found->matchPaths.begin(), found->matchPaths.end(), [](const IDSMatchPath& path) {
+                        return path.path == "/" || path.queryPath == "/";
+                    });
+            };
+            for(size_t i = 0; i < 8; ++i)
+                if(!verify(i, false)) return Fail("A corner used the old unconditional reverse enclosure rule.");
+            if(!ExpectMatch(db, u8"⿰甲▤(乙丁戊)", u8"\uECC2") ||
+                !ExpectMatch(db, u8"⿰甲▤(乙丁戊)", u8"\uECC3") ||
+                ExpectMatch(db, ordinary[0], u8"\uECC4") || ExpectMatch(db, ordinary[0], u8"\uECC5"))
+                return Fail("Corner decomposition lost content normalization or ignored origin and position boundaries.");
+            auto replaceEvidence = [&](const char* text) {
+                IDSImportReader reader = [=](const IDSImportRecordCallback& emit, std::string&) {
+                    IDSImportRecord record;
+                    record.glyphs = {u8"\uECFF"};
+                    record.expression = record.ids = text;
+                    return emit(record);
+                };
+                return db.ReimportPrivateDB(reader) == 0;
+            };
+            for(size_t proof = 0; proof < 8; ++proof) {
+                const std::string evidence = std::string(directions[proof]) + remainders[proof] + u8"戊";
+                if(!replaceEvidence(evidence.c_str())) return Fail("Could not import corner capability evidence.");
+                for(size_t i = 0; i < 8; ++i) {
+                    const bool hasInstance = std::string(directions[i]) == directions[proof] &&
+                        std::string(remainders[i]) == remainders[proof];
+                    if(!verify(i, hasInstance))
+                        return Fail("Corner decomposition failed its exclusive direction or actual-component condition.");
+                }
+            }
+            for(const char* evidence: {u8"⿸[1]乙戊", u8"⿸乙t戊", u8"⿸乙\U000E0100戊"}) {
+                if(!replaceEvidence(evidence)) return Fail("Could not replace qualified corner evidence.");
+                if(!verify(0, false) || !verify(1, false))
+                    return Fail("Corner evidence leaked between positions, suffixes or IVS.");
+            }
+            if(!ExpectMatch(db, u8"⿱甲⿸乙\U000E0100丙", u8"\uECC0") ||
+                ExpectMatch(db, u8"⿱甲⿰乙\U000E0100丙", u8"\uECC0"))
+                return Fail("An exact-IVS enclosure instance did not select the corresponding branch.");
+            if(!replaceEvidence(u8"⿸乙戊") || !verify(0, true))
+                return Fail("Could not restore corner enclosure evidence.");
+            IDSqueryOptions noPaths;
+            noPaths.trackMatchPaths = false;
+            IDSOwner query = ParseIDSOwned(cornerCases[0].regrouped);
+            const auto detailed = db.MatchDetailed(query.get(), noPaths);
+            if(std::none_of(detailed.begin(), detailed.end(), [](const IDSMatchDetail& detail) {
+                   return detail.glyph == Ideograph(u8"\uEC00") && detail.matchPaths.empty();
+               })) return Fail("Conditional corner decomposition ignored optional path tracing.");
+            {
+                IDSdatabase reloaded("corner-decomposition");
+                if(!ExpectMatch(reloaded, cornerCases[0].regrouped, u8"\uEC00") ||
+                    ExpectMatch(reloaded, ordinary[0], u8"\uEC00"))
+                    return Fail("Reloading the database lost exclusive corner evidence.");
+            }
+            if(!replaceEvidence(u8"戊") || !verify(0, false))
+                return Fail("Removing a private instance did not restore the ordinary-layout branch.");
+            if(!replaceEvidence(u8"⿸甲戊") ||
+                !ExpectMatch(db, u8"⿱<var=x>⿸<var=x>丙", u8"\uECC6") ||
+                ExpectMatch(db, u8"⿱<var=x>⿸<var=x>丙", u8"\uEC00") ||
+                ExpectMatch(db, u8"⿱<var=x>⿰<var=x>丙", u8"\uECC6") ||
+                !replaceEvidence(u8"戊") ||
+                !ExpectMatch(db, u8"⿱<var=x>⿰<var=x>丙", u8"\uECC6") ||
+                ExpectMatch(db, u8"⿱<var=x>⿸<var=x>丙", u8"\uECC6"))
+                return Fail("Conditional corner layouts lost repeated variables or used the query as capability evidence.");
+        }
+        std::remove("db/corner-decomposition.dat");
+        std::remove("db/corner-decomposition.sqlite");
+        std::remove("db/corner-forward.sqlite");
+        {
+            std::ofstream source("db/corner-forward.dat");
+            for(size_t i = 0; i < 8; ++i) {
+                source << Ideograph(uint32_t(0xEC40 + i)).toString() << '\t' << cornerCases[i].regrouped << '\n';
+                source << Ideograph(uint32_t(0xEC50 + i)).toString() << '\t' << ordinary[i] << '\n';
+            }
+        }
+        {
+            IDSdatabase db("corner-forward");
+            if(db.ImportDB("db/corner-forward.dat") != 0) return Fail("Could not import corner forward rules.");
+            IDSqueryOptions strict;
+            strict.strictEnclosureMatch = true;
+            for(size_t i = 0; i < 8; ++i) {
+                const std::string nested = Ideograph(uint32_t(0xEC40 + i)).toString();
+                const std::string plain = Ideograph(uint32_t(0xEC50 + i)).toString();
+                if(!ExpectMatch(db, cornerCases[i].enclosure, nested.c_str()) ||
+                    !ExpectMatchWithOptions(db, cornerCases[i].enclosure, strict, nested.c_str()) ||
+                    !ExpectMatch(db, cornerCases[i].enclosure, plain.c_str()) ||
+                    ExpectMatchWithOptions(db, cornerCases[i].enclosure, strict, plain.c_str()))
+                    return Fail("Replacing inverse rules removed an existing forward combination.");
+            }
+        }
+        std::remove("db/corner-forward.dat");
+        std::remove("db/corner-forward.sqlite");
+    }
+
+    // 上/下三边包围的特例优先于旧拆解，父层视图与正向组合共用同一条件。
+    {
+        std::remove("db/vertical-enclosure.sqlite");
+        {
+            std::ofstream source("db/vertical-enclosure.dat");
+            source << u8"亠\t⿱丶一\n亡\t⿱亠𠃊\n吂\t⿱亡口\n吂T\t⿱亡口\n";
+            source << u8"䏎\t⿰月凡\n䏎T\t⿰⺼凡\n𣎆\t⿱吂䏎\n";
+            source << u8"嬴\t⿵𣎆女\n羸\t⿵𣎆羊\n赢\t⿵𣎆贝\n";
+            source << u8"齐\t⿱文⿰丿丨\n斉\t⿵齐二\n弜\t⿰弓弓\n𩰲\t⿱弜鬲\n鬻\t⿶𩰲米T\n";
+            source << u8"\uED00\t⿵⿱吂T䏎T女\n\uED01\t⿵⿱甲⿰丿⺃乙\n";
+            source << u8"\uED02\t⿵⿱甲⿰丿乚乙\n\uED03\t⿵⿱甲⿰㇒丨乙\n";
+            source << u8"\uED04\t⿵⿱甲⿰#(P)#(S)乙\n\uED05\t⿵⿱甲⿰月凡乙\n";
+            source << u8"\uED06\t⿵⿱吂⿰日凡乙\n\uED07\t⿵⿱吂⿰月⿹㇈乂女\n";
+            source << u8"\uED08\t⿵𣎆月\n\uED09\t⿱⿵𣎆女心\n\uED0A\t⿵[1]𣎆女\n";
+            source << u8"\uED0B\t⿵▤[申=0:2](吂䏎)女\n";
+            source << u8"\uED0D\t⿵𣎆⿰木木\n林\t⿰木木\n\uED0E\t⿵𣎆林\n";
+            source << u8"\uED80\t⿰甲甲\n\uED81\t⿰甲t甲w\n\uED82\t⿰甲乙\n\uED83\t⿱甲甲\n";
+            source << u8"\uED84\t\uED80\n";
+            const char* a[] = {u8"\uED80", u8"\uED81", u8"\uED82", u8"\uED83", u8"\uED84", u8"\uED80t"};
+            for(size_t i = 0; i < 6; ++i)
+                source << Ideograph(uint32_t(0xED10 + i)).toString() << u8"\t⿶⿱" << a[i] << u8"乙丙\n";
+            const char* exceptions[] = {u8"北", u8"𨺅", u8"𦥑y", u8"行"};
+            for(size_t i = 0; i < 4; ++i)
+                source << Ideograph(uint32_t(0xED20 + i)).toString() << u8"\t⿶⿱" << exceptions[i] << u8"乙丙\n";
+            source << u8"\uED28\t⿶⿱⿰甲甲乙丙\n\uED29\t⿱⿶𩰲米T心\n\uED2A\t⿶[1]𩰲米T\n";
+            source << u8"\uED30\t⿱吂⿲月女凡\n\uED31\t⿱⿴弜米T鬲\n";
+            source << u8"\uED32\t⿱吂⿵䏎女\n\uED33\t⿱⿶弜米T鬲\n";
+        }
+        {
+            IDSdatabase db("vertical-enclosure");
+            if(db.ImportDB("db/vertical-enclosure.dat") != 0) return Fail("Could not import vertical enclosure rules.");
+            IDSqueryOptions strict;
+            strict.strictEnclosureMatch = true;
+            struct Case { const char* query; const char* glyph; bool expected; };
+            const Case cases[] = {
+                {u8"⿱吂⿲月女凡", u8"嬴", true}, {u8"⿱吂⿵䏎女", u8"嬴", false},
+                {u8"⿱⬚⿵⬚⬚", u8"嬴", false}, {u8"⿱吂⿲⺼女凡", u8"\uED00", true},
+                {u8"⿱甲⿲丿乙⺃", u8"\uED01", true}, {u8"⿱甲⿲丿乙乚", u8"\uED02", false},
+                {u8"⿱甲⿵⿰丿乚乙", u8"\uED02", true}, {u8"⿱甲⿲㇒乙丨", u8"\uED03", false},
+                {u8"⿱甲⿲#(P)乙#(S)", u8"\uED04", false},
+                {u8"⿱甲⿲月乙凡", u8"\uED05", false}, {u8"⿱甲⿵⿰月凡乙", u8"\uED05", true},
+                {u8"⿱吂⿲日乙凡", u8"\uED06", false}, {u8"⿱吂⿲月女⿹㇈乂", u8"\uED07", true},
+                {u8"⿱⿱吂⿲月女凡心", u8"\uED09", true},
+                {u8"⿱吂⿲月女凡", u8"\uED0A", false}, {u8"⿱吂⿲月女凡", u8"\uED0B", false},
+                {u8"⿱吂▥(月木木凡)", u8"\uED0D", true}, {u8"⿱吂▥(月木木凡)", u8"\uED0E", true},
+                {u8"⿱⿴弜米T鬲", u8"鬻", true}, {u8"⿱⿶弜米T鬲", u8"鬻", false},
+                {u8"⿱⿴弜米T鬲", u8"\uED2A", false}, {u8"⿱⿱⿴弜米T鬲心", u8"\uED29", true},
+                {u8"⿱⿴⿰甲甲丙乙", u8"\uED28", true},
+                {u8"⿵𣎆女", u8"\uED30", true}, {u8"⿶𩰲米T", u8"\uED31", true},
+                {u8"⿵𣎆女", u8"\uED32", true}, {u8"⿶𩰲米T", u8"\uED33", true},
+                {u8"⿵⬚⬚", u8"\uED30", true}, {u8"⿶⬚⬚", u8"\uED31", true}};
+            for(const auto& item: cases) {
+                const bool actual = ExpectMatch(db, item.query, item.glyph);
+                if(actual != item.expected || ExpectMatchWithOptions(db, item.query, strict, item.glyph) != item.expected) {
+                    std::cerr << "vertical query=" << item.query << " glyph=" << item.glyph << " expected=" << item.expected << std::endl;
+                    return Fail("A vertical enclosure ignored its conditional layout or forward direction.");
+                }
+            }
+            const char* a[] = {u8"\uED80", u8"\uED81", u8"\uED82", u8"\uED83", u8"\uED84", u8"\uED80t"};
+            for(size_t i = 0; i < 6; ++i) {
+                const bool special = i == 0 || i == 1 || i == 4;
+                const std::string glyph = Ideograph(uint32_t(0xED10 + i)).toString();
+                const std::string full = std::string(u8"⿱⿴") + a[i] + u8"丙乙";
+                const std::string below = std::string(u8"⿱⿶") + a[i] + u8"丙乙";
+                if(ExpectMatch(db, full.c_str(), glyph.c_str()) != special ||
+                    ExpectMatch(db, below.c_str(), glyph.c_str()) == special)
+                    return Fail("Repeated frames borrowed a suffix, accepted vertical repetition or confused different glyphs.");
+            }
+            const char* exceptions[] = {u8"北", u8"𨺅", u8"𦥑y", u8"行"};
+            for(size_t i = 0; i < 4; ++i) {
+                const std::string glyph = Ideograph(uint32_t(0xED20 + i)).toString();
+                const std::string query = std::string(u8"⿱⿴") + exceptions[i] + u8"丙乙";
+                if(!ExpectMatch(db, query.c_str(), glyph.c_str())) return Fail("A below-enclosure exception was missed.");
+            }
+            if(!ExpectMatch(db, u8"⿱吂⿲<var=x><var=x>凡", u8"\uED08") ||
+                ExpectMatch(db, u8"⿱吂⿲<var=x><var=x>凡", u8"嬴") ||
+                !ExpectMatch(db, u8"<search=⿱吂⿲月女凡>", u8"嬴") ||
+                ExpectMatch(db, u8"<search=⿱吂⿵䏎女>", u8"嬴") ||
+                !ExpectMatch(db, u8"<search=⿱⿴弜米T鬲>", u8"鬻"))
+                return Fail("Search or repeated-variable semantics were lost in vertical enclosure layouts.");
+            for(const auto& item: cases) {
+                if(!item.expected) continue;
+                IDSOwner query = ParseIDSOwned(item.query);
+                const auto details = db.MatchDetailed(query.get());
+                const auto found = std::find_if(details.begin(), details.end(), [&](const IDSMatchDetail& detail) {
+                    return detail.glyph == Ideograph(item.glyph);
+                });
+                if(found == details.end() || found->matchPaths.size() < 3)
+                    return Fail("A vertical enclosure layout did not trace its original components.");
+                for(const auto& path: found->matchPaths)
+                    if(!IsValidCandidatePath(db, found->matchedIDS, path.path)) {
+                        std::cerr << "invalid vertical path=" << path.path << " IDS=" << found->matchedIDS << std::endl;
+                        return Fail("A vertical enclosure path points outside the original IDS tree.");
+                    }
+            }
+            IDSqueryOptions untracked;
+            untracked.trackMatchPaths = false;
+            IDSOwner query = ParseIDSOwned(u8"⿱吂⿲月女凡");
+            const auto results = db.MatchDetailed(query.get(), untracked);
+            if(std::none_of(results.begin(), results.end(), [](const IDSMatchDetail& detail) {
+                   return detail.glyph == Ideograph(u8"嬴") && detail.matchPaths.empty();
+               })) return Fail("Vertical enclosure layouts ignored optional path tracing.");
+        }
+        {
+            IDSdatabase reloaded("vertical-enclosure");
+            if(!ExpectMatch(reloaded, u8"⿱吂⿲月女凡", u8"嬴") ||
+                ExpectMatch(reloaded, u8"⿱吂⿵䏎女", u8"嬴") ||
+                !ExpectMatch(reloaded, u8"⿱⿴弜米T鬲", u8"鬻"))
+                return Fail("Vertical enclosure rules required a database reimport.");
+        }
+        std::remove("db/vertical-enclosure.dat");
+        std::remove("db/vertical-enclosure.sqlite");
+    }
+
+    // 三边包围的补边推导：正向无条件，反向只允许拆下完整的名单笔形。
+    {
+        struct CompletionRule { const char* surround; const char* axis; const char* first; const char* last; };
+        const CompletionRule rules[] = {
+            {u8"⿵", u8"⿰", u8"⿸", u8"⿹"}, {u8"⿶", u8"⿰", u8"⿺", u8"⿽"},
+            {u8"⿷", u8"⿱", u8"⿸", u8"⿺"}, {u8"⿼", u8"⿱", u8"⿹", u8"⿽"}};
+        struct Boundary { const char* a; const char* b; bool simpleA; bool simpleB; };
+        const Boundary boundaries[] = {
+            {u8"甲", u8"乙", false, false}, {u8"一", u8"乙", true, false},
+            {u8"甲", u8"丨", false, true}, {"#(H)", "#(Sg)", true, true},
+            {u8"㇀", u8"㇚", true, true}, {u8"二", u8"㇄", false, false},
+            {"#(HSg)", "#(SHw)", false, false}, {u8"\uE404", u8"\uE405", false, false},
+            {u8"\uE400t", u8"\uE401", false, true}, {u8"#(㇃)", u8"#(亅)", true, true},
+            {u8"一unknown", u8"\uE400t", false, false},
+            {u8"㇏", u8"丶", true, true}, {u8"㇁", u8"㇂", true, true},
+            {u8"㇃", u8"㇖", true, true}, {u8"㇢", u8"㇒", true, true},
+            {"#(Hg)", "#(Pg)", true, true}, {"#(Wg)", "#(Ng)", true, true},
+            {u8"#(一)", u8"#(㇚)", true, true}, {u8"㇐", u8"㇑", true, true},
+            {u8"\uE406", u8"\uE407", false, false}};
+        struct CompletionCase { std::string expressions[3]; std::string glyphs[3]; bool simpleA, simpleB; };
+        std::vector<CompletionCase> cases;
+        for(const auto& rule: rules)
+            for(const auto& boundary: boundaries) {
+                CompletionCase item;
+                item.expressions[0] = std::string(rule.surround) + rule.axis + boundary.a + boundary.b + u8"丙";
+                item.expressions[1] = std::string(rule.axis) + rule.first + boundary.a + u8"丙" + boundary.b;
+                item.expressions[2] = std::string(rule.axis) + boundary.a + rule.last + boundary.b + u8"丙";
+                item.simpleA = boundary.simpleA;
+                item.simpleB = boundary.simpleB;
+                for(size_t i = 0; i < 3; ++i)
+                    item.glyphs[i] = Ideograph(uint32_t(0xE500 + cases.size() * 3 + i)).toString();
+                cases.push_back(std::move(item));
+            }
+        std::remove("db/enclosure-completion.sqlite");
+        {
+            std::ofstream source("db/enclosure-completion.dat");
+            source << u8"一\t#(H)\n丨\t#(S)\n亅\t#(Sg)\n二\t⿱一一\n";
+            source << u8"㇀\t#(T)\n㇄\t#(SHw)\n";
+            source << u8"\uE400\t#(H)\n\uE400t\t#(HSg)\n\uE401\t\uE400\n";
+            source << u8"\uE402\t\uE403\n\uE403\t\uE402\n";
+            source << u8"\uE404\t#(H丨)\n\uE405\t#(-H)\n";
+            source << u8"\uE406\t#(HbS)\n\uE407\t#(Hz)\n";
+            for(const auto& item: cases)
+                for(size_t i = 0; i < 3; ++i) source << item.glyphs[i] << '\t' << item.expressions[i] << '\n';
+            source << u8"匸\t⿱一𠃊\n𠃊\t#(SH)\n";
+            source << u8"\uE410\t⿷匸丙\n\uE411\t⿷[1]匸丙\n";
+            source << u8"\uE412\t⿷▤[甲=0:2](一𠃊)丙\n";
+            source << u8"\uE413\t⿷▤(一丨乙)丙\n";
+            source << u8"\uE414\t⿷▤(甲一丨)丙\n";
+            source << u8"\uE415\t⿷⿱\uE402\uE403丙\n";
+            source << u8"\uE416\t⿷⿱一一丙\n\uE417\t⿷⿱一丨丙\n";
+            source << u8"十\t⿻一丨\n土\t⿱十一\n士\t{士}⿱十一\n";
+            source << u8"圡\t⿷土丶\n压\t⿸厂圡\n";
+            source << u8"\uE418\t▤[甲=0:2](十一)\n\uE419\t⿷\uE418丶\n";
+            source << u8"厊\t⿸厂牙\n牙\t⿹𡕒g丿\n牙y\t⿱厂s才\n";
+            source << u8"厜\t⿸厂垂\n垂\t⿻𡈼龷\n";
+            source << u8"鳫\t⿸厂鳥\n鳥\t⿴烏一\n烏\t⿱丿灬\n";
+            source << u8"㕋\t⿸厂金\n金\t⿻全丷\n金d.\t⿱人d⿻王丷\n";
+        }
+        IDSdatabase db("enclosure-completion");
+        if(db.ImportDB("db/enclosure-completion.dat") != 0)
+            return Fail("Could not import three-sided enclosure completion cases.");
+        IDSqueryOptions strict;
+        strict.strictEnclosureMatch = true;
+        if(!ExpectMatch(db, u8"⿸厂⿱⬚⬚", u8"压") ||
+            !ExpectMatch(db, u8"<search=⿸厂⿱⬚⬚>", u8"压") ||
+            ExpectMatchWithOptions(db, u8"⿸厂⿱⬚⬚", strict, u8"压") ||
+            ExpectMatch(db, u8"⿱⿸十丶一", u8"\uE419"))
+            return Fail("A named enclosure's own origin hid its explicit original split or removed a foreign origin.");
+        if(!ExpectMatch(db, u8"⿸厂⿱⬚⬚", u8"鳫") ||
+            !ExpectMatch(db, u8"<search=⿸厂⿱⬚⬚>", u8"鳫") ||
+            ExpectMatchWithOptions(db, u8"⿸厂⿱⬚⬚", strict, u8"鳫"))
+            return Fail("Full enclosure completion did not expose the vertical view of 鳫.");
+        for(const char* glyph: {u8"厊", u8"厜", u8"㕋"})
+            if(ExpectMatch(db, u8"⿸厂⿱⬚⬚", glyph))
+                return Fail("Enclosure completion inferred an unsupported overlap, full enclosure or suffix variant.");
+        IDSOwner yaQuery = ParseIDSOwned(u8"⿸厂⿱⬚⬚");
+        const auto yaDetails = db.MatchDetailed(yaQuery.get());
+        const auto ya = std::find_if(yaDetails.begin(), yaDetails.end(),
+            [](const IDSMatchDetail& detail) { return detail.glyph == Ideograph(u8"压"); });
+        if(ya == yaDetails.end() || ya->matchPaths.size() < 4 ||
+            std::none_of(ya->matchPaths.begin(), ya->matchPaths.end(), [](const IDSMatchPath& path) {
+                return path.queryPath == "/child[1]/child[0]" && path.path == "/child[1].ids[0]/child[1]";
+            }))
+            return Fail("A wildcard lost one of the original pieces of the promoted corner enclosure.");
+        for(const auto& item: cases)
+            for(size_t q = 0; q < 3; ++q)
+                for(size_t c = 0; c < 3; ++c) {
+                    const bool expected = q == c || q == 0 ||
+                        (c == 0 && (q == 1 ? item.simpleB : item.simpleA));
+                    if(ExpectMatch(db, item.expressions[q].c_str(), item.glyphs[c].c_str()) != expected) {
+                        std::cerr << "completion query=" << item.expressions[q] << " candidate=" << item.expressions[c]
+                                  << " expected=" << expected << std::endl;
+                        return Fail("Three-sided enclosure completion changed direction or boundary conditions.");
+                    }
+                    if(q != c && ExpectMatchWithOptions(db, item.expressions[q].c_str(), strict, item.glyphs[c].c_str()))
+                        return Fail("Strict mode allowed approximate three-sided completion.");
+                }
+        if(!ExpectMatch(db, u8"⿱一⿺𠃊丙", u8"\uE410") ||
+            !ExpectMatch(db, u8"<search=⿱一⿺𠃊丙>", u8"\uE410") ||
+            ExpectMatch(db, u8"⿱一⿺𠃊丙", u8"\uE411") ||
+            ExpectMatch(db, u8"⿱一⿺𠃊丙", u8"\uE412") ||
+            ExpectMatch(db, u8"⿱▤(一丨)⿺乙丙", u8"\uE413") ||
+            ExpectMatch(db, u8"⿱⿸甲丙▤(一丨)", u8"\uE414"))
+            return Fail("Completion ignored an alias, position, origin boundary or whole-stroke condition.");
+        const size_t leftRule = 2 * (sizeof(boundaries) / sizeof(boundaries[0]));
+        if(!ExpectMatch(db, u8"⿱⿸⬚丙⬚", cases[leftRule + 2].glyphs[0].c_str()) ||
+            ExpectMatch(db, u8"⿱⿸⬚丙⬚", u8"\uE415") ||
+            ExpectMatch(db, u8"⿱⬚⿺⬚丙", u8"\uE415"))
+            return Fail("A wildcard prevented a qualifying actual boundary stroke from being recognized.");
+        if(!ExpectMatch(db, u8"⿱⿸<var=a>丙<var=a>", u8"\uE416") ||
+            ExpectMatch(db, u8"⿱⿸<var=a>丙<var=a>", u8"\uE417"))
+            return Fail("Three-sided completion lost repeated-variable bindings.");
+        for(size_t rule = 0; rule < 4; ++rule) {
+            const auto& item = cases[rule * (sizeof(boundaries) / sizeof(boundaries[0])) + 3];
+            for(size_t q: {0U, 1U, 2U}) {
+                IDSOwner expression = ParseIDSOwned(item.expressions[q]);
+                const auto results = db.MatchDetailed(expression.get());
+                const std::string& glyph = item.glyphs[q == 0 ? 1 : 0];
+                const auto result = std::find_if(results.begin(), results.end(),
+                    [&](const IDSMatchDetail& detail) { return detail.glyph == Ideograph(glyph); });
+                if(result == results.end() || result->matchPaths.size() < 3 ||
+                    std::any_of(result->matchPaths.begin(), result->matchPaths.end(), [](const IDSMatchPath& path) {
+                        return path.path == "/" || path.queryPath == "/";
+                    }))
+                    return Fail("A completion direction lost the individual original component paths.");
+            }
+        }
+        IDSOwner query = ParseIDSOwned(u8"⿱一⿺𠃊丙");
+        const auto details = db.MatchDetailed(query.get());
+        const auto found = std::find_if(details.begin(), details.end(),
+            [](const IDSMatchDetail& detail) { return detail.glyph == Ideograph(u8"\uE410"); });
+        if(found == details.end() || found->matchPaths.size() < 3 ||
+            std::any_of(found->matchPaths.begin(), found->matchPaths.end(),
+                [](const IDSMatchPath& path) { return path.path == "/" || path.queryPath == "/"; }))
+            return Fail("Three-sided completion lost the original A/B/C match paths.");
+        IDSqueryOptions untracked;
+        untracked.trackMatchPaths = false;
+        const auto noPaths = db.MatchDetailed(query.get(), untracked);
+        if(std::none_of(noPaths.begin(), noPaths.end(), [](const IDSMatchDetail& detail) {
+            return detail.glyph == Ideograph(u8"\uE410") && detail.matchPaths.empty(); }))
+            return Fail("Completion did not respect optional path tracking.");
+        std::remove("db/enclosure-completion.dat");
+        std::remove("db/enclosure-completion.sqlite");
+    }
+
+    // 全包围：优先三段视图，否则按完整单笔画外提；三边视图还须有原始实例。
+    {
+        struct FullCase {
+            std::string glyph, full, bridge, peelA, peelB, semiA, semiB;
+            bool repeat, simpleA, simpleB;
+        };
+        std::vector<FullCase> cases;
+        struct Parts { const char* a; const char* b; bool repeat, simpleA, simpleB; };
+        const Parts parts[] = {
+            {u8"甲", u8"乙", false, false, false}, {u8"一", u8"乙", false, true, false},
+            {u8"甲", u8"丨", false, false, true}, {u8"一", u8"一", true, true, true},
+            {u8"甲a", u8"甲b", true, false, false}, {"#(H)", "#(S)", false, true, true}};
+        for(bool vertical: {true, false}) {
+            const std::string axis = vertical ? u8"⿱" : u8"⿰";
+            const std::string ternary = vertical ? u8"⿳" : u8"⿲";
+            for(const auto& part: parts) {
+                FullCase item;
+                item.glyph = Ideograph(uint32_t(0xE900 + cases.size())).toString();
+                item.full = std::string(u8"⿴") + axis + part.a + part.b + u8"丙";
+                item.bridge = ternary + part.a + u8"丙" + part.b;
+                item.peelA = axis + part.a + u8"⿴" + part.b + u8"丙";
+                item.peelB = axis + u8"⿴" + part.a + u8"丙" + part.b;
+                item.semiA = axis + part.a + (vertical ? u8"⿶" : u8"⿼") + part.b + u8"丙";
+                item.semiB = axis + (vertical ? u8"⿵" : u8"⿷") + part.a + u8"丙" + part.b;
+                item.repeat = part.repeat; item.simpleA = part.simpleA; item.simpleB = part.simpleB;
+                cases.push_back(std::move(item));
+            }
+        }
+        std::remove("db/full-enclosure-layout.sqlite");
+        {
+            std::ofstream source("db/full-enclosure-layout.dat");
+            source << u8"一\t#(H)\n丨\t#(S)\n";
+            for(size_t i = 0; i < cases.size(); ++i) {
+                const auto& item = cases[i];
+                source << item.glyph << '\t' << item.full << '\n';
+                source << Ideograph(uint32_t(0xE940 + i)).toString() << '\t' << item.peelA << '\n';
+                source << Ideograph(uint32_t(0xE960 + i)).toString() << '\t' << item.peelB << '\n';
+            }
+            source << u8"衣\t⿱甲乙\n北\t⿰甲乙\n𨺅\t⿰甲乙\n𦥑\t⿰甲乙\n行\t⿰甲乙\n";
+            source << u8"\uE980\t⿴衣丙\n\uE981\t⿴北丙\n\uE982\t⿴𨺅丙\n\uE983\t⿴𦥑丙\n\uE984\t⿴行丙\n";
+            source << u8"\uE985\t⿴[1]⿱一乙丙\n\uE986\t⿴▤[甲=0:2](一乙)丙\n";
+            source << u8"\uE987\t⿴⿱⿰甲乙⿰甲乙丙\n\uE988\t⿴⿰⿱甲乙⿱甲乙丙\n";
+            source << u8"\uE990\t⿴⿱一丁丙\n\uE991\t⿶丁乙\n";
+            source << u8"\uE992\t⿴⿱戊丨丙\n\uE993\t⿵戊乙\n";
+            source << u8"\uE994\t⿴⿰一己丙\n\uE995\t⿼己乙\n";
+            source << u8"\uE996\t⿴⿰庚丨丙\n\uE997\t⿷庚乙\n";
+            source << u8"\uE998\t⿴⿱一辛丙\n\uE999\t⿶辛t乙\n";
+            source << u8"\uE99A\t⿴⿱一壬丙\n\uE99B\t⿶[1]壬乙\n";
+            source << u8"\uE99C\t⿴⿱⿱甲乙丨丙\n\uE99D\t⿴⿱⿱甲乙⿱甲乙丙\n";
+            source << u8"十\t⿻一丨\n土\t⿱十一\n士\t{士}⿱十一\n\uE99E\t⿴土丶\n";
+        }
+        {
+            IDSdatabase db("full-enclosure-layout");
+            if(db.ImportDB("db/full-enclosure-layout.dat") != 0)
+                return Fail("Could not import full-enclosure layout cases.");
+            IDSqueryOptions strict;
+            strict.strictEnclosureMatch = true;
+            for(size_t i = 0; i < cases.size(); ++i) {
+                const auto& item = cases[i];
+                const std::string queries[] = {item.bridge, item.peelA, item.peelB, item.semiA, item.semiB};
+                const bool expected[] = {item.repeat, !item.repeat && item.simpleA,
+                    !item.repeat && item.simpleB, false, false};
+                for(size_t q = 0; q < 5; ++q) {
+                    if(ExpectMatch(db, queries[q].c_str(), item.glyph.c_str()) != expected[q]) {
+                        std::cerr << "full query=" << queries[q] << " candidate=" << item.full
+                                  << " expected=" << expected[q] << std::endl;
+                        return Fail("Full enclosure inverse guards or priority changed.");
+                    }
+                    if(ExpectMatchWithOptions(db, queries[q].c_str(), strict, item.glyph.c_str()))
+                        return Fail("Strict mode allowed approximate full-enclosure matching.");
+                }
+                for(uint32_t offset: {0xE940U, 0xE960U})
+                    if(!ExpectMatch(db, item.full.c_str(), Ideograph(uint32_t(offset + i)).toString().c_str()))
+                        return Fail("Full enclosure forward inference acquired inverse restrictions.");
+            }
+            for(const char* glyph: {u8"\uE980", u8"\uE981", u8"\uE982", u8"\uE983", u8"\uE984"}) {
+                const bool vertical = std::string(glyph) == u8"\uE980";
+                if(!ExpectMatch(db, vertical ? u8"⿳甲丙乙" : u8"⿲甲丙乙", glyph))
+                    return Fail("A named full-enclosure bridge exception was not recognized.");
+            }
+            if(ExpectMatch(db, u8"⿱一⿴乙丙", u8"\uE985") ||
+                ExpectMatch(db, u8"⿱一⿴乙丙", u8"\uE986") ||
+                !ExpectMatch(db, u8"⿳⿰甲乙丙⿰甲乙", u8"\uE987") ||
+                !ExpectMatch(db, u8"⿲⿱甲乙丙⿱甲乙", u8"\uE988") ||
+                ExpectMatch(db, u8"⿱一⿶辛丙", u8"\uE998") ||
+                ExpectMatch(db, u8"⿱一⿶壬丙", u8"\uE99A") ||
+                !ExpectMatch(db, u8"⿱⿴十丶一", u8"\uE99E"))
+                return Fail("Full enclosure ignored positions, origins or repeated pattern units.");
+            const char* evidenceQueries[] = {u8"⿱一⿶丁丙", u8"⿱⿵戊丙丨", u8"⿰一⿼己丙", u8"⿰⿷庚丙丨"};
+            for(size_t i = 0; i < 4; ++i) {
+                const std::string glyph = Ideograph(uint32_t(0xE990 + i * 2)).toString();
+                if(!ExpectMatch(db, evidenceQueries[i], glyph.c_str()))
+                    return Fail("A raw directional instance did not enable the corresponding three-sided view.");
+                IDSOwner query = ParseIDSOwned(evidenceQueries[i]);
+                const auto details = db.MatchDetailed(query.get());
+                const auto found = std::find_if(details.begin(), details.end(), [&](const IDSMatchDetail& detail) {
+                    return detail.glyph == Ideograph(glyph);
+                });
+                if(found == details.end() || found->matchPaths.size() < 3 ||
+                    std::any_of(found->matchPaths.begin(), found->matchPaths.end(), [](const IDSMatchPath& path) {
+                        return path.path == "/" || path.queryPath == "/";
+                    })) return Fail("Full-enclosure layout lost original component paths.");
+            }
+            for(const char* queryText: {u8"⿱⿴⬚丙丨", u8"⿳⬚丙⬚"}) {
+                const bool bridge = std::string(queryText) == u8"⿳⬚丙⬚";
+                const Ideograph glyph(bridge ? u8"\uE99D" : u8"\uE99C");
+                IDSOwner query = ParseIDSOwned(queryText);
+                const auto results = db.MatchDetailed(query.get());
+                const auto found = std::find_if(results.begin(), results.end(), [&](const IDSMatchDetail& detail) {
+                    return detail.glyph == glyph;
+                });
+                if(found == results.end() || found->matchPaths.size() < (bridge ? 5U : 3U) ||
+                    std::any_of(found->matchPaths.begin(), found->matchPaths.end(), [](const IDSMatchPath& path) {
+                        const size_t colon = path.path.find(':');
+                        return path.path == "/" || path.queryPath == "/" ||
+                            (colon != std::string::npos && path.path.find("]/child[", colon) != std::string::npos);
+                    })) return Fail("A grouped full-enclosure view lost or invented HV range paths.");
+            }
+        }
+        {
+            IDSdatabase reloaded("full-enclosure-layout");
+            if(!ExpectMatch(reloaded, u8"⿰⿷庚丙丨", u8"\uE996"))
+                return Fail("Full-enclosure instance evidence was not rebuilt on database load.");
+        }
+        std::remove("db/full-enclosure-layout.dat");
+        std::remove("db/full-enclosure-layout.sqlite");
+    }
+
+    // 合法的全包围视图还必须能拼入父层 HV；不能只在子树根部生效。
+    {
+        std::remove("db/enclosure-parent-view.sqlite");
+        {
+            std::ofstream source("db/enclosure-parent-view.dat");
+            source << u8"一\t#(H)\n丨\t#(S)\n艹\t⿻〢一\n龷\t⿱艹一\n";
+            source << u8"甚\t⿱⿵艹二匹\n其\t⿱⿴龷二八d\n其n\t⿱⿴龷二八\n";
+            source << u8"基\t⿱其n土\n惎\t⿱其n心\n朞\t⿱其n⺝\n";
+            source << u8"\uEB00\t⿴龷二\n\uEB01\t⿱⿱⿵艹二一八\n";
+            source << u8"\uEB02\t⿱⿴[1]龷二八\n\uEB03\t▤[甲=0:1](⿴龷二八)\n";
+            source << u8"\uEB04\t⿱⿴龷二⿴龷二\n\uEB05\t⿱⿴龷二⿴龷三\n";
+            source << u8"\uEB06\t⿱⿴⿱一⿱丨乙丙丁\n";
+            source << u8"\uEB07\t⿱⿴⿱甲乙丙丁\n\uEB08\t⿱⿴⿱一一丙丁\n";
+            source << u8"\uEB09\t⿱⿴⿱辛丨丙丁\n\uEB0A\t⿵辛t乙\n";
+            source << u8"\uEB0B\t▤[甲=1:2](⿴龷二八)\n";
+            source << u8"\uEB10\t⿱⿴⿱一乙丙丁\n\uEB11\t⿱⿴⿱甲丨丙丁\n";
+            source << u8"\uEB12\t⿰⿴⿰一乙丙丁\n\uEB13\t⿰⿴⿰甲丨丙丁\n";
+            source << u8"\uEB14\t⿰⿴⿰甲甲丙丁\n";
+        }
+        {
+            IDSdatabase db("enclosure-parent-view");
+            if(db.ImportDB("db/enclosure-parent-view.dat") != 0)
+                return Fail("Could not import parent HV enclosure-view cases.");
+            const char* queryText = u8"⿱⿵艹⬚⬚";
+            IDSOwner query = ParseIDSOwned(queryText);
+            IDSqueryOptions strict;
+            strict.strictEnclosureMatch = true;
+            for(const char* glyph: {u8"其", u8"基", u8"惎", u8"朞", u8"\uEB00"}) {
+                if(!ExpectMatch(db, queryText, glyph) || !ExpectMatch(db, u8"<search=⿱⿵艹⬚⬚>", glyph) ||
+                    ExpectMatchWithOptions(db, queryText, strict, glyph))
+                    return Fail("A valid full-enclosure view did not join its parent HV sequence.");
+            }
+            if(!ExpectMatchWithOptions(db, queryText, strict, u8"\uEB01") ||
+                !ExpectMatch(db, queryText, u8"\uEB0B") ||
+                ExpectMatch(db, queryText, u8"\uEB02") || ExpectMatch(db, queryText, u8"\uEB03") ||
+                ExpectMatch(db, u8"⿱⿱⿵艹⬚⬚⬚", u8"\uEB02") ||
+                ExpectMatch(db, u8"⿱一丨⿱⿴乙丙丁", u8"\uEB06") ||
+                ExpectMatch(db, u8"⿱甲⿱⿴乙丙丁", u8"\uEB07") ||
+                ExpectMatch(db, u8"⿱一⿱⿴一丙丁", u8"\uEB08") ||
+                ExpectMatch(db, u8"⿱⿱⿵辛丙丨丁", u8"\uEB09"))
+                return Fail("Parent HV views ignored strict mode, origins, priority, suffixes or bounded expansion.");
+            struct ViewCase { const char* query; const char* glyph; };
+            const ViewCase views[] = {
+                {u8"⿱一⿱⿴乙丙丁", u8"\uEB10"}, {u8"⿱⿱⿴甲丙丨丁", u8"\uEB11"},
+                {u8"⿰一⿰⿴乙丙丁", u8"\uEB12"}, {u8"⿰⿰⿴甲丙丨丁", u8"\uEB13"},
+                {u8"⿲甲丙⿰甲丁", u8"\uEB14"},
+                {u8"⿱⿱⿵艹<var=x>一⿱⿵艹<var=x>一", u8"\uEB04"}};
+            for(const auto& item: views)
+                if(!ExpectMatch(db, item.query, item.glyph) ||
+                    ExpectMatchWithOptions(db, item.query, strict, item.glyph))
+                    return Fail("Parent HV composition lost a direction, repeated unit or variable binding.");
+            if(ExpectMatch(db, views[5].query, u8"\uEB05"))
+                return Fail("Two enclosure subtrees lost shared-variable constraints.");
+            const auto details = db.MatchDetailed(query.get());
+            for(const char* glyph: {u8"其", u8"基", u8"惎", u8"朞"}) {
+                const auto found = std::find_if(details.begin(), details.end(), [&](const IDSMatchDetail& detail) {
+                    return detail.glyph == Ideograph(glyph);
+                });
+                if(found == details.end() || found->matchPaths.size() < 4 ||
+                    std::any_of(found->matchPaths.begin(), found->matchPaths.end(), [](const IDSMatchPath& path) {
+                        return path.path == "/" || path.queryPath == "/";
+                    }) || std::none_of(found->matchPaths.begin(), found->matchPaths.end(), [](const IDSMatchPath& path) {
+                        return path.path.find(".ids[") != std::string::npos;
+                    })) return Fail("A parent HV view did not map its paths back to the original definition.");
+            }
+            IDSqueryOptions untracked;
+            untracked.trackMatchPaths = false;
+            const auto withoutPaths = db.MatchDetailed(query.get(), untracked);
+            if(withoutPaths.size() != details.size() ||
+                std::any_of(withoutPaths.begin(), withoutPaths.end(), [](const IDSMatchDetail& detail) {
+                    return !detail.matchPaths.empty();
+                })) return Fail("Parent HV views changed results when path tracing was disabled.");
+        }
+        {
+            sqlite3* legacyCache = nullptr;
+            if(sqlite3_open("db/enclosure-parent-view.sqlite", &legacyCache) != SQLITE_OK)
+                return Fail("Could not open the stale-boundary cache fixture.");
+            const int result = sqlite3_exec(legacyCache,
+                u8"UPDATE query_ids_entries SET ids_text='▤[艹=0:1](艹一|)' "
+                u8"WHERE glyph_id IN (SELECT id FROM glyphs WHERE glyph_key='龷')", nullptr, nullptr, nullptr);
+            sqlite3_close(legacyCache);
+            if(result != SQLITE_OK) return Fail("Could not simulate an existing binary cache boundary.");
+            IDSdatabase reloaded("enclosure-parent-view");
+            if(!ExpectMatch(reloaded, u8"⿱⿵艹⬚⬚", u8"其"))
+                return Fail("Parent enclosure views required a database reimport.");
+        }
+        std::remove("db/enclosure-parent-view.dat");
+        std::remove("db/enclosure-parent-view.sqlite");
+    }
 
     IDSOwner basicStroke = ParseIDSOwned("#(S)");
     if(basicStroke == nullptr || basicStroke->GetType() != IDS_STROKE)
@@ -537,6 +1360,34 @@ int main() {
             return Fail("One ordinary glyph node satisfied repeated search terms.");
     }
     std::remove("db/repeated-strokes.sqlite");
+
+    // 笔画下界需要覆盖同码位的后缀定义；木d 是较少笔画的可互认字形。
+    std::remove("db/same-base-stroke-search.sqlite");
+    {
+        IDSdatabase database("same-base-stroke-search", IDSdbOpenMode::StartEmpty);
+        IDSImportReader reader = [](const IDSImportRecordCallback& emit, std::string&) {
+            const char* glyphs[] = {u8"木", u8"木d", u8"一", u8"\uE190"};
+            const char* expressions[] = {u8"#(一丨丿丶)", u8"#(一丨)", u8"#(一)", u8"⿰木d一"};
+            for(size_t index = 0; index < 4; index++) {
+                IDSImportRecord record;
+                record.line = index + 1;
+                record.idsIndex = 1;
+                record.glyphs = {glyphs[index]};
+                record.expression = expressions[index];
+                record.ids = record.expression;
+                if(!emit(record)) return false;
+            }
+            return true;
+        };
+        if(database.ImportDB(reader) != 0)
+            return Fail("The same-base stroke-search fixture could not be imported.");
+        IDSqueryOptions options;
+        options.useComponentIndex = false;
+        options.useSearchPresencePrefilter = false;
+        if(!ExpectMatchWithOptions(database, u8"<search=木,一>", options, u8"\uE190"))
+            return Fail("Search stroke pruning rejected a lower-stroke same-base suffix variant.");
+    }
+    std::remove("db/same-base-stroke-search.sqlite");
 
     // A repeated variable may bind a contiguous HV expansion and later match
     // an ideograph that expands to the same directional sequence.
@@ -847,11 +1698,24 @@ int main() {
         source << u8"爿\t⿰⿱𠃊丆丨\n";
         source << u8"壯\t⿰爿士\n";
         source << u8"奘\t⿱壯大\n";
+        source << u8"壬H\t⿱一士\n";
+        source << u8"任H\t⿰亻壬H\n";
+        source << u8"火\t⿻人丷\n";
+        source << u8"𤇲T\t⿱任H火\n";
     }
     {
         IDSdatabase hvOriginDatabase("hv-origin");
         if(hvOriginDatabase.ImportDB("db/hv-origin.dat") != 0)
             return Fail("The HV origin-range fixture could not be imported.");
+        for(const char* text: {u8"<search=王>", u8"<search=王,丷>", u8"<search=丷,王>"}) {
+            IDSOwner query = ParseIDSOwned(text);
+            IDSqueryOptions fullScan;
+            fullScan.useComponentIndex = false;
+            if(HasIdeograph(hvOriginDatabase.MatchQuery(query.get(), fullScan), u8"𤇲T"))
+                return Fail("Multi-term search confused the 士 source in 壬H with 土 in 王.");
+        }
+        if(!ExpectMatch(hvOriginDatabase, u8"<search=士,丷>", u8"𤇲T"))
+            return Fail("HV source protection lost the real 士 component.");
         IDSOwner sameIDSQuery = ParseIDSOwned(u8"⿱一二");
         if(sameIDSQuery == nullptr)
             return Fail("The same-IDS prefix fixture query did not parse.");
@@ -929,6 +1793,25 @@ int main() {
     }
     std::remove("db/hv-origin.dat");
     {
+        std::ofstream source("db/hv-origin-overlap.dat");
+        source << u8"一\t#(H)\n十\t⿻丨一\n𬂛\t{𬂛}⿻丨一\n"
+            u8"土\t⿱十一\t⿻丄一\n士\t{士}⿱十一\t{士}⿻丄一\n"
+            u8"干\t⿱一十\t⿻丅一\n王\t⿱一土\t⿱干一;⿻工一\n"
+            u8"壬H\t⿱一士\n任H\t⿰亻壬H\n火\t⿻人丷\n𤇲T\t⿱任H火\n";
+        source.close();
+        IDSdatabase fixture("hv-origin-overlap",IDSdbOpenMode::StartEmpty);
+        if(fixture.ImportDB("db/hv-origin-overlap.dat") != 0) return Fail("Could not import HV overlap fixture.");
+        for(const char* q: {u8"<search=王,丷>",u8"<search=丷,王>"}) {
+            IDSqueryOptions options; options.useComponentIndex=false;
+            if(HasIdeograph(fixture.MatchQuery(ParseIDSOwned(q).get(),options),u8"𤇲T"))
+                return Fail("An alternate overlay bypassed a conflicting HV origin.");
+        }
+        if(!ExpectMatch(fixture,u8"<search=士,丷>",u8"𤇲T"))
+            return Fail("HV conflict protection rejected the original 士 component.");
+        std::remove("db/hv-origin-overlap.dat");
+        std::remove("db/hv-origin-overlap.sqlite");
+    }
+    {
         IDSdatabase reloadedHVOriginDatabase("hv-origin");
         if(!ExpectMatch(reloadedHVOriginDatabase, u8"<search=爿>", u8"奘"))
             return Fail("Nested raw component search changed after SQLite reload.");
@@ -947,6 +1830,26 @@ int main() {
         }
         if(!foundReloadedFlattenedHu)
             return Fail("The alternate flattened HV path did not survive SQLite reload.");
+        for(const char* text: {u8"<search=士>", u8"<search=土>", u8"<search=言,斤>"}) {
+            IDSOwner query = ParseIDSOwned(text);
+            IDSqueryOptions indexed, fullScan;
+            fullScan.useComponentIndex = false;
+            const auto actual = reloadedHVOriginDatabase.MatchDetailed(query.get(), indexed);
+            const auto expected = reloadedHVOriginDatabase.MatchDetailed(query.get(), fullScan);
+            if(actual.size() != expected.size()) return Fail("Original-glyph candidates changed HV results.");
+            for(size_t i = 0; i < actual.size(); ++i) {
+                if(!(actual[i].glyph == expected[i].glyph) || actual[i].matchedIDS != expected[i].matchedIDS ||
+                    actual[i].matchPaths.size() != expected[i].matchPaths.size())
+                    return Fail("Original-glyph candidates changed HV result details.");
+                for(size_t j = 0; j < actual[i].matchPaths.size(); ++j) {
+                    const auto& a = actual[i].matchPaths[j];
+                    const auto& b = expected[i].matchPaths[j];
+                    if(a.kind != b.kind || a.index != b.index || a.queryExpressionIndex != b.queryExpressionIndex ||
+                        a.queryPath != b.queryPath || a.path != b.path)
+                        return Fail("Original-glyph candidates changed an HV match path.");
+                }
+            }
+        }
     }
     std::remove("db/hv-origin.sqlite");
 
@@ -959,7 +1862,7 @@ int main() {
             return Fail("The SQLite test database could not be imported.");
         if(stages != std::vector<IDSimportStage>({IDSimportStage::Reading, IDSimportStage::HVCache,
                 IDSimportStage::StrokeNeutralCache, IDSimportStage::ComponentIndex,
-                IDSimportStage::StrokeCache, IDSimportStage::Saving, IDSimportStage::Complete}))
+                IDSimportStage::StrokeCache, IDSimportStage::Saving, IDSimportStage::StructureViews, IDSimportStage::Complete}))
             return Fail("The database import did not report its stages in order.");
     }
     IDSdatabase emptyImportTarget("replace-query", IDSdbOpenMode::StartEmpty);
@@ -973,6 +1876,11 @@ int main() {
     const std::vector<Ideograph> unprofiledMatches = database.MatchQuery(profileQuery.get());
     IDSQueryProfile profile;
     IDSqueryOptions profileOptions;
+    std::vector<std::string> queryStages;
+    profileOptions.progress = [&](const std::string& stage,size_t done,size_t total) {
+        if(total && done>total) throw std::runtime_error("Query progress exceeds its stage total.");
+        queryStages.push_back(stage);
+    };
     profileOptions.profile = &profile;
     const std::vector<Ideograph> profiledMatches = database.MatchQuery(profileQuery.get(), profileOptions);
     if(profiledMatches != unprofiledMatches || profile.equivalentQueries == 0 || profile.indexAttempts == 0 ||
@@ -980,14 +1888,30 @@ int main() {
         return Fail("Query profiling changed matches or omitted scan counters.");
     profile = IDSQueryProfile();
     const std::vector<IDSMatchDetail> profiledDetails = database.MatchDetailed(profileQuery.get(), profileOptions);
+    if(queryStages.empty() || queryStages.back()!="Complete" ||
+        std::find(queryStages.begin(),queryStages.end(),"Scanning")==queryStages.end() ||
+        std::find(queryStages.begin(),queryStages.end(),"Building details")==queryStages.end())
+        return Fail("Detailed query progress did not report scan, detail and completion stages.");
     if(profile.detailedGlyphs != unprofiledMatches.size() || profiledDetails.size() != unprofiledMatches.size())
         return Fail("Detailed query profiling did not account for every matched glyph.");
+
+    IDSOwner presenceProfileQuery = ParseIDSOwned(u8"<search=木,目>");
+    if(presenceProfileQuery == nullptr) return Fail("The search-presence profile query did not parse.");
+    IDSQueryProfile presenceProfile;
+    IDSqueryOptions presenceOptions;
+    presenceOptions.profile = &presenceProfile;
+    database.MatchQuery(presenceProfileQuery.get(), presenceOptions);
+    if(presenceProfile.searchTermPrefilterAttempts == 0 ||
+        presenceProfile.searchTermPresenceChecks == 0 || presenceProfile.recursiveSearchCalls == 0 ||
+        presenceProfile.recursiveMatchCalls == 0)
+        return Fail("Search profiling did not count the presence prefilter and exact recursive matcher.");
 
     IDSOwner structuredComponentQuery = ParseIDSOwned(u8"<search=合>");
     if(structuredComponentQuery == nullptr) return Fail("The structured-component index fixture did not parse.");
     IDSQueryProfile structuredProfile;
     IDSqueryOptions structuredOptions;
     structuredOptions.profile = &structuredProfile;
+    structuredOptions.useSearchViewIndex = true;
     const std::vector<IDSMatchDetail> structuredDetails =
         database.MatchDetailed(structuredComponentQuery.get(), structuredOptions);
     const auto hvMatch = std::find_if(structuredDetails.begin(), structuredDetails.end(), [](const IDSMatchDetail& detail) {
@@ -995,6 +1919,47 @@ int main() {
     });
     if(structuredProfile.indexedPasses == 0 || hvMatch == structuredDetails.end())
         return Fail("A structured search component was not indexed without losing its HV match.");
+    if(std::none_of(structuredProfile.indexDiagnostics.begin(), structuredProfile.indexDiagnostics.end(),
+            [](const std::string& item) { return item.find("view-index sources=") == 0; }))
+        return Fail("The experimental view ownership and fallback ledger was not built.");
+    if(std::none_of(structuredProfile.indexDiagnostics.begin(), structuredProfile.indexDiagnostics.end(),
+            [](const std::string& item) { return item.find("interval-index keys=") == 0; }) ||
+       std::none_of(structuredProfile.indexDiagnostics.begin(), structuredProfile.indexDiagnostics.end(),
+            [](const std::string& item) { return item.find(u8"合: interval-index direct_hits=") == 0; }))
+        return Fail("The experimental contiguous HV interval index was not built or queried.");
+    if(std::none_of(structuredProfile.indexDiagnostics.begin(), structuredProfile.indexDiagnostics.end(),
+            [](const std::string& item) { return item.find("recursive component candidates=") == 0; }))
+        return Fail("The recursive component candidate stage did not report its candidate count.");
+
+    // 多条件取交集时，无法索引的条件必须保守跳过，路径也必须与全扫描一致。
+    for(const char* text: {u8"<search=木,目>", u8"<search=木,木>", u8"<search=<any=木,目>,口>",
+            u8"<search=合,木>", u8"<search=㇄,㇄>", u8"<search=木,<residue=0>>",
+            u8"<search=<var=a>,<var=a>>"}) {
+        IDSOwner query = ParseIDSOwned(text);
+        if(query == nullptr) return Fail("An index comparison query did not parse.");
+        IDSqueryOptions indexed, fullScan;
+        indexed.cacheSearchStates = true;
+        indexed.useSearchViewIndex = true;
+        indexed.earlySearchStrokePrune = true;
+        fullScan.useComponentIndex = false;
+        fullScan.cacheSearchStates = false;
+        fullScan.useSearchPresencePrefilter = false;
+        const auto actual = database.MatchDetailed(query.get(), indexed);
+        const auto expected = database.MatchDetailed(query.get(), fullScan);
+        if(actual.size() != expected.size()) return Fail("Index filtering changed the number of detailed results.");
+        for(size_t i = 0; i < actual.size(); ++i) {
+            if(!(actual[i].glyph == expected[i].glyph) || actual[i].matchedIDS != expected[i].matchedIDS ||
+                actual[i].rawIDS != expected[i].rawIDS || actual[i].matchPaths.size() != expected[i].matchPaths.size())
+                return Fail("Index filtering changed detailed search results.");
+            for(size_t j = 0; j < actual[i].matchPaths.size(); ++j) {
+                const auto& a = actual[i].matchPaths[j];
+                const auto& b = expected[i].matchPaths[j];
+                if(a.kind != b.kind || a.index != b.index || a.queryExpressionIndex != b.queryExpressionIndex ||
+                    a.queryPath != b.queryPath || a.path != b.path)
+                    return Fail("Index filtering changed a match path.");
+            }
+        }
+    }
 
     sqlite3* sameExpressionDatabase = nullptr;
     if(sqlite3_open_v2("db/replace-query.sqlite", &sameExpressionDatabase, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
@@ -1221,7 +2186,7 @@ int main() {
         return Fail("A valid private IDS library could not be imported.");
     const std::vector<IDSimportStage> expectedImportStages = {IDSimportStage::Reading, IDSimportStage::HVCache,
         IDSimportStage::StrokeNeutralCache, IDSimportStage::ComponentIndex, IDSimportStage::StrokeCache,
-        IDSimportStage::Saving, IDSimportStage::Complete};
+        IDSimportStage::Saving, IDSimportStage::StructureViews, IDSimportStage::Complete};
     if(privateImportStages != expectedImportStages)
         return Fail("Private IDS import did not report its stages in order.");
     if(database.GetLastImportReport().rebuiltCacheGlyphs != 2)
@@ -1842,16 +2807,16 @@ int main() {
             return Fail("The single-stroke query did not parse.");
 
         const std::vector<Ideograph> matches = singleStrokeDatabase.MatchQuery(singleStrokeQuery.get());
-        if(!HasIdeograph(matches, u8"\uE120") || HasIdeograph(matches, u8"\uE121"))
-            return Fail("A CJK single-stroke fallback matched an unrelated glyph suffix.");
+        if(!HasIdeograph(matches, u8"\uE120") || !HasIdeograph(matches, u8"\uE121"))
+            return Fail("Structural CJK stroke aliases lost same-base suffix equivalence.");
 
         IDSOwner ordinaryStrokeQuery = ParseIDSOwned(u8"\u2FF0\u4E00\u4E36");
         if(ordinaryStrokeQuery == nullptr)
             return Fail("The ordinary single-stroke query did not parse.");
 
         const std::vector<Ideograph> ordinaryMatches = singleStrokeDatabase.MatchQuery(ordinaryStrokeQuery.get());
-        if(!HasIdeograph(ordinaryMatches, u8"\uE120") || HasIdeograph(ordinaryMatches, u8"\uE121"))
-            return Fail("An ordinary single-stroke glyph matched an unrelated glyph suffix.");
+        if(!HasIdeograph(ordinaryMatches, u8"\uE120") || !HasIdeograph(ordinaryMatches, u8"\uE121"))
+            return Fail("Structural stroke components lost same-base suffix equivalence.");
     }
     std::remove("db/single-stroke-suffix.sqlite");
 
@@ -1889,8 +2854,8 @@ int main() {
 
         const std::vector<Ideograph> matches = singleStrokeSameIDSDatabase.MatchQuery(query.get());
         if(!HasIdeograph(matches, u8"\uE131") || !HasIdeograph(matches, u8"\uE133") ||
-            HasIdeograph(matches, u8"\uE132"))
-            return Fail("Single-stroke same-IDS matching did not preserve suffix boundaries.");
+            !HasIdeograph(matches, u8"\uE132"))
+            return Fail("Exact single-stroke signatures did not recognize a suffixed identical shape.");
     }
     std::remove("db/single-stroke-same-ids.sqlite");
 

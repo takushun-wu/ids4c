@@ -54,6 +54,8 @@
 
 查询表达式的完整语法说明已移至 [docs/query-syntax-zh.md](docs/query-syntax-zh.md)。该文档涵盖 <search>、<any>、<except>、笔画/余笔画条件、变量、Unicode 转义、U+1F504 替换查询以及 ▥、▤ 等结构扩展。
 
+结构等效及近似匹配的方向、条件和缓存限制见 [IDS 等效规则](docs/equal.md)。
+
 ## 目录结构
 
 ```text

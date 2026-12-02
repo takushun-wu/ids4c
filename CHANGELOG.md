@@ -1,5 +1,31 @@
 # 变更记录 / Changelog
 
+## v0.5.0
+
+### 新增与改进 / Added and Changed
+
+- 增加 C++、Python 及 GUI/CLI 的 IDS 归一化能力，支持字形等价级别、根字形、HV 输出、结果数量及无法求解运算符的处理选项。
+- 增加 `<all=...>` 查询，以及笔画序列中 `*`、`%` 通配符；GUI 增加归一化界面、重建缓存和查询进度显示。选项调整不再自动重复搜索。
+- 扩展重叠及全、半包围结构的有方向等效与近似视图；规则、前提和严格匹配限制见 [IDS 等效规则](docs/equal.md)。
+- 引入查询计划、共享结构视图及 SQLite 持久化缓存；部件搜索采用一级倒排、逐项存在性预检和保守的笔画下界，无法安全筛选时回退完整匹配。
+- 重构数据库、搜索、笔画、归一化和结构视图模块；CLI 增加归一化、查询进度与性能诊断选项。
+
+- Added IDS normalization for C++, Python, GUI, and CLI, including equivalence, root glyph, HV output, result limit, and unresolved-operation options.
+- Added `<all=...>` and stroke-sequence `*` / `%` query wildcards. The GUI adds normalization, cache rebuilding, and query progress; changing options no longer automatically reruns a search.
+- Extended directional overlap and enclosure equivalence and approximate views. See the [IDS equivalence reference](docs/equal.md) (Chinese) for rules, conditions, and strict-mode limits.
+- Added query plans, shared structure views, and persistent SQLite caches. Component searches use direct postings, per-term presence checks, and conservative stroke bounds, falling back to full matching where filtering is unsafe.
+- Reorganized database, search, stroke, normalization, and structure-view modules. The CLI adds normalization, progress, and performance diagnostics.
+
+### 修复与升级 / Fixes and Upgrade Notes
+
+- 修复 HV 展开隐藏原始命名部件导致的漏匹配，以及同 base 后缀变体笔画数不同时可能发生的过度剪枝；原始定义回退继续遵守交叠过滤和唯一化规则。
+- 候选视图缓存随规则、数据库和相关配置变化而失效或重建；首次构建或升级缓存可能耗时并写入 SQLite，建议备份数据库和保留导入源文件。普通查询不应依赖数据库随程序复制。
+- API 和缓存实现已有变更，请重新编译依赖程序和 Python 模块；Python 扩展需匹配目标解释器的 ABI 与架构。
+
+- Fixed missed components hidden by HV expansion and overly aggressive stroke pruning across same-base suffix variants. Raw-definition fallback continues to respect overlay filtering and uniqueness rules.
+- Candidate-view caches are invalidated or rebuilt when rules, data, or relevant settings change. Initial cache construction or upgrade can take time and write to SQLite; back up databases and retain import sources. Release builds do not copy databases automatically.
+- APIs and caches have changed; rebuild dependent applications and Python modules. Python extensions must match the target interpreter ABI and architecture.
+
 ## v0.4.1
 
 ### 修复 / Fixed

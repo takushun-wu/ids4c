@@ -279,6 +279,7 @@ static bool SearchTermNeedsQuotes(const std::string& term) {
 
 std::string SearchExpression::toString() const {
     std::string output =
+        _mode == SEARCH_EXPRESSION_MATCH_ALL ? "<all=" :
         _mode == SEARCH_EXPRESSION_ANY ? "<any=" : (_mode == SEARCH_EXPRESSION_EXCEPT ? "<except=" : "<search=");
     for(size_t index = 0; index < _terms.size(); index++) {
         const std::string term = _terms[index]->toString();
@@ -833,7 +834,7 @@ static bool IsSearchWhitespace(char32_t character) {
 }
 
 static bool IsSearchExpressionStart(const std::u32string& input, size_t start) {
-    return input.compare(start, 8, U"<search=") == 0 || input.compare(start, 5, U"<any=") == 0;
+    return input.compare(start, 8, U"<search=") == 0 || input.compare(start, 5, U"<any=") == 0 || input.compare(start,5,U"<all=")==0;
 }
 
 static bool IsExceptExpressionStart(const std::u32string& input, size_t start) {
@@ -850,6 +851,11 @@ static bool GetSearchExpressionPrefix(
     if(input.compare(start, 5, U"<any=") == 0) {
         mode         = SEARCH_EXPRESSION_ANY;
         prefixLength = 5;
+        return true;
+    }
+    if(input.compare(start,5,U"<all=")==0) {
+        mode=SEARCH_EXPRESSION_MATCH_ALL;
+        prefixLength=5;
         return true;
     }
     return false;
@@ -1439,7 +1445,7 @@ IDSOwner ParseIDSOwned(std::string ids, IDSParseError* parseError) {
                     const bool negative = jToken[0] == '-';
                     const std::string strokeName = negative ? jToken.substr(1) : jToken;
                     bool valid = false;
-                    if(abstractLetterChain || strokeName == "H" || strokeName == "Hg" || strokeName == "S" || strokeName == "Sg" ||
+                    if(strokeName == "*" || strokeName == "%" || abstractLetterChain || strokeName == "H" || strokeName == "Hg" || strokeName == "S" || strokeName == "Sg" ||
                         strokeName == "P" || strokeName == "Pg" || strokeName == "N" || strokeName == "Ng" ||
                         strokeName == "D" || strokeName == "T" || strokeName == "J" || strokeName == "Z" ||
                         strokeName == "Wg" || strokeName == "Qa" || strokeName == "Qb" || strokeName == "Qc" ||

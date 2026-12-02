@@ -2,6 +2,12 @@
 
 [English](python-api.md)
 
+## 0.5.0：IDS 归一化
+
+`database.normalize_ids(ids4c.parse("⿰⿱十一也"), equivalence="ignore_suffix", find_root=True, output_hv_extracted=False, max_results=8, unresolved_operation="keep")` 返回归一化结果；通过 `result.candidates` 获取候选、`result.complete` 检查结果是否完整。`equivalence` 支持 `strict`、`ignore_unique`、`ignore_suffix` 和 `ignore_ivs`；`unresolved_operation` 为 `keep` 或 `drop`。根字形保留实际后缀及 IVS。
+
+`database.prepare_component_views(options, persist=True)` 可显式准备持久化结构视图。有关方向和限制，参见 [IDS 等效规则](equal.md)。
+
 本文只说明 Python binding 的使用方式。构建、Python 版本匹配、运行时数据库准备和数据导入来源请参阅根目录 README；查询语法请参阅 [query-syntax-zh.md](query-syntax-zh.md)。
 
 ## 导入模块

@@ -30,10 +30,12 @@ public:
 class IDSui: public Gtk::Window {
 public:
     IDSui();
-    virtual ~IDSui() = default;
+    virtual ~IDSui();
 
 protected:
     Gtk::Box                      mainBox;
+    Gtk::Notebook                 modeTabs;
+    Gtk::Box                      queryOptionsBox, normalizeOptionsBox;
     Gtk::Entry                    entry;
     Gtk::Button                   queryButton;
     Gtk::Box                      r1Box, r2Box, r3Box, r4Box, r5Box, r6Box, r1BoxEquivalent;
@@ -42,12 +44,14 @@ protected:
     Gtk::TextView                 resultBox;
     Glib::RefPtr<Gtk::TextBuffer> resultBuf;
 
-    Gtk::MenuBar                 menuBar;
-    Gtk::MenuItem                menuItemFile, menuItemHelp;
-    Gtk::Menu                    menuFile, menuHelp;
-    Gtk::MenuItem                menuItemFileDatabase, menuItemFileSettings, menuItemFileExit;
-    Gtk::MenuItem                menuItemHelpAbout;
-    Gtk::Statusbar               statusBar;
+    Gtk::MenuBar   menuBar;
+    Gtk::MenuItem  menuItemFile, menuItemHelp;
+    Gtk::Menu      menuFile, menuHelp;
+    Gtk::MenuItem  menuItemFileDatabase, menuItemFileSettings, menuItemFileExit;
+    Gtk::MenuItem  menuItemHelpAbout;
+    Gtk::Statusbar statusBar;
+    // Gtk::ProgressBar             queryProgress_;
+    sigc::connection             progressTimer_;
     Gtk::RadioButton::Group      rgFilter;
     Gtk::RadioButton             rbFilterAll, rbFilterLcSuffix, rbFilterLocale, rbFilterLocaleKeepIVS;
     Gtk::CheckButton             cbIgnoreOverlay, cbShowDetails, cbTrackMatchPaths;
@@ -61,6 +65,10 @@ protected:
     Gtk::Label                   equivalentQueryLabel;
     Gtk::Label                   equivalentUILabel;
     Gtk::ComboBoxText            cbUnification;
+    Gtk::Label                   labelNormalizeEquivalence, labelNormalizeLimit;
+    Gtk::ComboBoxText            cbNormalizeEquivalence, cbNormalizeUnresolved;
+    Gtk::CheckButton             cbNormalizeRoot, cbNormalizeHV;
+    Gtk::SpinButton              normalizeLimit;
     IWDSUnificationLevel         unificationLevel = IWDS_UNIFICATION_NONE;
     std::vector<IDSunicodeBlock> selectedUnicodeBlocks_;
 
@@ -84,16 +92,24 @@ protected:
     std::vector<Ideograph>       result;
     std::vector<IDSMatchDetail>  resultDetails_;
     std::chrono::milliseconds    queryTime;
-    bool                         pendingShowDetails_ = false;
-    std::string                  pendingQueryText_;
-    IDSqueryOptions              pendingQueryOptions_;
+    enum class Task { Query, Normalize, Rebuild };
+    Task                pendingTask_ = Task::Query;
+    IDSNormalizeOptions pendingNormalizeOptions_;
+    std::string         normalizedResult_;
+    bool                haveQueryResults_ = false;
+    std::string         pendingQueryText_;
+    IDSqueryOptions     pendingQueryOptions_;
 
     Glib::Dispatcher  dispatcher_;
+    Glib::Dispatcher  cacheProgressDispatcher_;
     std::thread       worker_;
     std::atomic<bool> running_{false};
     std::mutex        result_mutex_;
     std::string       result_message_;
     std::string       equivalentQueryMessage_;
+    std::string       queryDiagnostics_;
+    std::string       cacheProgressMessage_;
+    int               progressPercent_ = -1;
 
     void            CreateMenuBar();
     void            CreateInputBar();
@@ -109,6 +125,8 @@ protected:
     void RunQueryTask();
     void onQueryFinished();
     void onQueryOptionsChanged();
+    void renderQueryResults();
+    void onRebuildCaches();
     void onSelectUnicodeBlocks();
 
     void onMenuDatabase();

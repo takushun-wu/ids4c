@@ -5,6 +5,7 @@
 #include <chrono>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,8 @@ namespace {
 
 IDSui::IDSui():
     mainBox(Gtk::ORIENTATION_VERTICAL, 0),
+    queryOptionsBox(Gtk::ORIENTATION_VERTICAL, 0),
+    normalizeOptionsBox(Gtk::ORIENTATION_HORIZONTAL, 6),
     queryButton("Query"),
     r1Box(Gtk::ORIENTATION_HORIZONTAL, 0),
     r2Box(Gtk::ORIENTATION_HORIZONTAL, 0),
@@ -63,13 +66,17 @@ IDSui::IDSui():
     rbFilterLocaleKeepIVS("Ignore other locales (keep IVS)", true),
     cbIgnoreOverlay(u8"Ignore \u2FFB overlay structures"),
     cbShowDetails("Show match details"),
-    cbTrackMatchPaths("Track match paths"),
+    cbTrackMatchPaths("Show match paths"),
     cbStrictEnclosureMatch("Strict enclosure matching"),
     labelOverlapMatchMode(u8"\u2FFB match:"),
     labelGlyphDomain("Glyphs:"),
     labelUnicodeBlock("Blocks:"),
     unicodeBlockButton("All blocks"),
-    labelUnification("IWDS") {
+    labelUnification("IWDS"),
+    labelNormalizeEquivalence("Equivalence:"),
+    labelNormalizeLimit("Maximum results:"),
+    cbNormalizeRoot("Find root"),
+    cbNormalizeHV("HV extracted") {
     set_title("Han Ideograph Finder");
     set_default_size(1024, 768);
     // Init
@@ -96,10 +103,35 @@ IDSui::IDSui():
     mainBox.pack_start(r2Box, Gtk::PACK_SHRINK);
     mainBox.pack_start(r3Box, Gtk::PACK_SHRINK);
     CreateRBFilters();
-    mainBox.pack_start(r4Box, Gtk::PACK_SHRINK);
-    mainBox.pack_start(r5Box, Gtk::PACK_SHRINK);
-    mainBox.pack_start(r6Box, Gtk::PACK_SHRINK);
+    queryOptionsBox.pack_start(r4Box, Gtk::PACK_SHRINK);
+    queryOptionsBox.pack_start(r5Box, Gtk::PACK_SHRINK);
+    queryOptionsBox.pack_start(r6Box, Gtk::PACK_SHRINK);
+    modeTabs.append_page(queryOptionsBox, "Query");
+    cbNormalizeEquivalence.append("strict", "Strict");
+    cbNormalizeEquivalence.append("ignore_unique", "Ignore unique");
+    cbNormalizeEquivalence.append("ignore_suffix", "Ignore suffix");
+    cbNormalizeEquivalence.append("ignore_ivs", "Ignore IVS");
+    cbNormalizeEquivalence.set_active_id("strict");
+    cbNormalizeUnresolved.append("keep", "Keep unresolved");
+    cbNormalizeUnresolved.append("drop", "Drop unresolved");
+    cbNormalizeUnresolved.set_active_id("keep");
+    normalizeLimit.set_range(1, 10000);
+    normalizeLimit.set_increments(1, 10);
+    normalizeLimit.set_value(1);
+    normalizeOptionsBox.pack_start(labelNormalizeEquivalence, Gtk::PACK_SHRINK);
+    normalizeOptionsBox.pack_start(cbNormalizeEquivalence, Gtk::PACK_SHRINK);
+    normalizeOptionsBox.pack_start(cbNormalizeRoot, Gtk::PACK_SHRINK);
+    normalizeOptionsBox.pack_start(cbNormalizeHV, Gtk::PACK_SHRINK);
+    normalizeOptionsBox.pack_start(labelNormalizeLimit, Gtk::PACK_SHRINK);
+    normalizeOptionsBox.pack_start(normalizeLimit, Gtk::PACK_SHRINK);
+    normalizeOptionsBox.pack_start(cbNormalizeUnresolved, Gtk::PACK_SHRINK);
+    modeTabs.append_page(normalizeOptionsBox, "Normalize");
+    modeTabs.signal_switch_page().connect(
+        [this](Gtk::Widget*, guint page) { queryButton.set_label(page == 0 ? "Query" : "Normalize"); });
+    mainBox.pack_start(modeTabs, Gtk::PACK_SHRINK);
     mainBox.pack_start(resultScrollBox);
+    // mainBox.pack_start(queryProgress_, Gtk::PACK_SHRINK);
+    // queryProgress_.set_show_text(true);
     mainBox.pack_start(statusBar, Gtk::PACK_SHRINK);
     // r1Box
     entry.override_font(queryFontCfg);
@@ -116,15 +148,37 @@ IDSui::IDSui():
     entry.signal_activate().connect(sigc::mem_fun(*this, &IDSui::onQuery));
     queryButton.signal_clicked().connect(sigc::mem_fun(*this, &IDSui::onQuery));
     dispatcher_.connect(sigc::mem_fun(*this, &IDSui::onQueryFinished));
+    cacheProgressDispatcher_.connect([this]() {
+        if(!running_) return;
+        std::string progress;
+        int         percent;
+        {
+            std::lock_guard<std::mutex> lock(result_mutex_);
+            progress = cacheProgressMessage_;
+            percent  = progressPercent_;
+        }
+        // queryProgress_.set_text(progress);
+        // if(percent>=0) queryProgress_.set_fraction(percent/100.0);
+        statusBar.pop();
+        statusBar.push(progress);
+    });
+    progressTimer_ = Glib::signal_timeout().connect([this]() {
+        if(running_) {
+            std::lock_guard<std::mutex> lock(result_mutex_);
+            // if(progressPercent_<0) queryProgress_.pulse();
+        }
+        return true;
+    }, 100);
     // Other initialization
     CreateDBTreeView();
     idsdb.reset(new IDSdatabase(selectedDB));
-    idsdb->config.fuzzyMatch.unificationLevel = unificationLevel;
+    idsdb->config.fuzzyMatch.unificationLevel            = unificationLevel;
     idsdb->config.fuzzyMatch.excludeNonEquivalentSameIDS = excludeNonEquivalentSameIDS;
-    idsdb->config.fuzzyMatch.defaultRegion    = defaultRegion;
+    idsdb->config.fuzzyMatch.defaultRegion               = defaultRegion;
     ParseLocaleSuffixFallbackOrder(localeSuffixFallbackOrder, idsdb->config.fuzzyMatch.localeSuffixFallbackOrder);
     // Show all children items
     show_all_children();
+    // queryProgress_.hide();
 }
 
 void IDSui::CreateMenuBar() {
@@ -157,7 +211,7 @@ void IDSui::CreateInputBar() {
         i->signal_clicked().connect(sigc::bind(sigc::mem_fun(*this, &IDSui::onInput), i->get_label()));
     }
     const std::vector<std::string> quickInput2 = {
-        "<search=>", "<stroke=>", "<residue=>", "<var=>", "<any=>", "<except=>"};
+        "<search=>", "<stroke=>", "<residue=>", "<var=>", "<all=>", "<any=>", "<except=>"};
     for(auto i: quickInput2)
         inputButton2.push_back(new Gtk::Button(i));
     for(auto i: inputButton2) {
@@ -232,8 +286,8 @@ void IDSui::CreateRBFilters() {
     cbIgnoreOverlay.signal_toggled().connect(sigc::mem_fun(*this, &IDSui::onQueryOptionsChanged));
     cbOverlapMatchMode.signal_changed().connect(sigc::mem_fun(*this, &IDSui::onQueryOptionsChanged));
     cbStrictEnclosureMatch.signal_toggled().connect(sigc::mem_fun(*this, &IDSui::onQueryOptionsChanged));
-    cbShowDetails.signal_toggled().connect(sigc::mem_fun(*this, &IDSui::onQueryOptionsChanged));
-    cbTrackMatchPaths.signal_toggled().connect(sigc::mem_fun(*this, &IDSui::onQueryOptionsChanged));
+    cbShowDetails.signal_toggled().connect(sigc::mem_fun(*this, &IDSui::renderQueryResults));
+    cbTrackMatchPaths.signal_toggled().connect(sigc::mem_fun(*this, &IDSui::renderQueryResults));
     cbGlyphDomain.signal_changed().connect(sigc::mem_fun(*this, &IDSui::onQueryOptionsChanged));
     unicodeBlockButton.signal_clicked().connect(sigc::mem_fun(*this, &IDSui::onSelectUnicodeBlocks));
     cbUnification.signal_changed().connect([this]() {
@@ -280,20 +334,20 @@ void IDSui::ReadConfigFile() {
     if(!fs::exists(cfgFile)) {
         fontCfg       = FONTCFG_DEFAULT;
         queryFontSize = QUERY_FONTSIZE_DEFAULT, resultFontSize = RESULT_FONTSIZE_DEFAULT;
-        selectedDB                = "";
-        defaultRegion             = "";
-        localeSuffixFallbackOrder = "";
+        selectedDB                  = "";
+        defaultRegion               = "";
+        localeSuffixFallbackOrder   = "";
         excludeNonEquivalentSameIDS = true;
-        unificationLevel          = IWDS_UNIFICATION_NONE;
-        tomlCfg                   = {
-            {                  "fontCfg",         FONTCFG_DEFAULT},
-            {            "queryFontSize",  QUERY_FONTSIZE_DEFAULT},
-            {           "resultFontSize", RESULT_FONTSIZE_DEFAULT},
-            {               "selectedDB",                      ""},
-            {            "defaultRegion",                      ""},
-            {"localeSuffixFallbackOrder",                      ""},
-            {"excludeNonEquivalentSameIDS",                 true},
-            {         "unificationLevel",                  "none"},
+        unificationLevel            = IWDS_UNIFICATION_NONE;
+        tomlCfg                     = {
+            {                    "fontCfg",         FONTCFG_DEFAULT},
+            {              "queryFontSize",  QUERY_FONTSIZE_DEFAULT},
+            {             "resultFontSize", RESULT_FONTSIZE_DEFAULT},
+            {                 "selectedDB",                      ""},
+            {              "defaultRegion",                      ""},
+            {  "localeSuffixFallbackOrder",                      ""},
+            {"excludeNonEquivalentSameIDS",                    true},
+            {           "unificationLevel",                  "none"},
         };
         std::ofstream outputCfg("./db/config.toml");
         outputCfg << tomlCfg;
@@ -314,17 +368,18 @@ void IDSui::ReadConfigFile() {
 void IDSui::WriteConfigFile() {
     tomlCfg["fontCfg"]       = fontCfg;
     tomlCfg["queryFontSize"] = queryFontSize, tomlCfg["resultFontSize"] = resultFontSize;
-    tomlCfg["selectedDB"]                = selectedDB;
-    tomlCfg["defaultRegion"]             = defaultRegion;
-    tomlCfg["localeSuffixFallbackOrder"] = localeSuffixFallbackOrder;
+    tomlCfg["selectedDB"]                  = selectedDB;
+    tomlCfg["defaultRegion"]               = defaultRegion;
+    tomlCfg["localeSuffixFallbackOrder"]   = localeSuffixFallbackOrder;
     tomlCfg["excludeNonEquivalentSameIDS"] = excludeNonEquivalentSameIDS;
-    tomlCfg["unificationLevel"]          = IWDSUnificationLevelName(unificationLevel);
+    tomlCfg["unificationLevel"]            = IWDSUnificationLevelName(unificationLevel);
     std::ofstream outputCfg("./db/config.toml");
     outputCfg << tomlCfg;
     outputCfg.close();
 }
 
 void IDSui::onQuery() {
+    if(running_) return;
     if(idsdb->isEmpty()) {
         const std::string& error = idsdb->GetLastError();
         statusBar.push(error.empty() ? "Empty database. Please import a database before querying." : error);
@@ -340,11 +395,38 @@ void IDSui::onQuery() {
         return;
     }
 
-    if(running_) return;
-    pendingQueryText_    = queryStr;
-    pendingQueryOptions_ = GetQueryOptions();
-    pendingShowDetails_  = cbShowDetails.get_active();
-    running_             = true;
+    pendingTask_                  = modeTabs.get_current_page() == 0 ? Task::Query : Task::Normalize;
+    pendingNormalizeOptions_      = IDSNormalizeOptions();
+    const std::string equivalence = cbNormalizeEquivalence.get_active_id();
+    if(equivalence == "ignore_unique")
+        pendingNormalizeOptions_.equivalence = IDSNormalizeEquivalence::IgnoreUnique;
+    else if(equivalence == "ignore_suffix")
+        pendingNormalizeOptions_.equivalence = IDSNormalizeEquivalence::IgnoreSuffix;
+    else if(equivalence == "ignore_ivs")
+        pendingNormalizeOptions_.equivalence = IDSNormalizeEquivalence::IgnoreIVS;
+    pendingNormalizeOptions_.findRoot          = cbNormalizeRoot.get_active();
+    pendingNormalizeOptions_.outputHVExtracted = cbNormalizeHV.get_active();
+    pendingNormalizeOptions_.maxResults        = static_cast<size_t>(normalizeLimit.get_value_as_int());
+    pendingNormalizeOptions_.unresolvedOperation =
+        cbNormalizeUnresolved.get_active_id() == "drop" ? IDSUnresolvedOperation::Drop : IDSUnresolvedOperation::Keep;
+    pendingQueryText_                    = queryStr;
+    pendingQueryOptions_                 = GetQueryOptions();
+    pendingQueryOptions_.trackMatchPaths = true;
+    running_                             = true;
+    {
+        std::lock_guard<std::mutex> lock(result_mutex_);
+        progressPercent_ = -1;
+    }
+    // queryProgress_.set_text("Preparing query");
+    // queryProgress_.show();
+    entry.set_editable(false);
+    for(auto* button: inputButton)
+        button->set_sensitive(false);
+    for(auto* button: inputButton2)
+        button->set_sensitive(false);
+    menuItemFileDatabase.set_sensitive(false);
+    menuItemFileSettings.set_sensitive(false);
+    modeTabs.set_sensitive(false);
     queryButton.set_sensitive(false);
     rbFilterAll.set_sensitive(false);
     rbFilterLcSuffix.set_sensitive(false);
@@ -359,7 +441,7 @@ void IDSui::onQuery() {
     cbGlyphDomain.set_sensitive(false);
     unicodeBlockButton.set_sensitive(false);
     equivalentQueryLabel.set_text("");
-    statusBar.push("Matching... Please wait.");
+    statusBar.push(pendingTask_ == Task::Normalize ? "Normalizing... Please wait." : "Matching... Please wait.");
 
     worker_ = std::thread(&IDSui::RunQueryTask, this);
 }
@@ -367,7 +449,64 @@ void IDSui::onQuery() {
 void IDSui::RunQueryTask() {
     std::string       message;
     std::string       equivalentMessage;
+    std::string       diagnostics;
     const std::string queryStr = pendingQueryText_;
+    IDSqueryOptions   options  = pendingQueryOptions_;
+    IDSQueryProfile   profile;
+    options.profile  = &profile;
+    options.progress = [this](const std::string& stage, size_t done, size_t total) {
+        {
+            std::lock_guard<std::mutex> lock(result_mutex_);
+            progressPercent_      = total ? static_cast<int>(100.0 * done / total) : -1;
+            cacheProgressMessage_ = stage;
+            if(total) cacheProgressMessage_ += ": " + std::to_string(progressPercent_) + "%";
+        }
+        cacheProgressDispatcher_.emit();
+    };
+    if(pendingTask_ != Task::Query) {
+        std::string output;
+        try {
+            if(pendingTask_ == Task::Rebuild) {
+                const bool ok = idsdb->RebuildAllCaches(options, [this](IDSimportStage stage) {
+                    {
+                        std::lock_guard<std::mutex> lock(result_mutex_);
+                        cacheProgressMessage_ = IDSImportStageName(stage);
+                    }
+                    cacheProgressDispatcher_.emit();
+                });
+                message       = ok ? "All caches rebuilt." : "Cache rebuild failed: " + idsdb->GetLastError();
+            } else {
+                IDSParseError error;
+                IDSOwner      query = ParseIDSOwned(queryStr, &error);
+                if(!query) {
+                    message = "Illegal expression";
+                    if(error.hasPosition) message += " at character #" + std::to_string(error.position + 1);
+                    if(!error.message.empty()) message += ": " + error.message;
+                } else {
+                    const auto normalized = idsdb->NormalizeIDS(query.get(), pendingNormalizeOptions_);
+                    for(const auto& candidate: normalized.candidates) {
+                        if(!output.empty()) output += "\n";
+                        output += candidate->toString();
+                    }
+                    message = std::to_string(normalized.candidates.size()) + " normalization result(s).";
+                    if(!normalized.complete) message += " Results may be incomplete.";
+                }
+            }
+        } catch(const std::exception& error) {
+            message = std::string("Operation failed: ") + error.what();
+        } catch(...) {
+            message = "Operation failed: unknown error.";
+        }
+        {
+            std::lock_guard<std::mutex> lock(result_mutex_);
+            result_message_   = message;
+            normalizedResult_ = output;
+            equivalentQueryMessage_.clear();
+            queryDiagnostics_.clear();
+        }
+        dispatcher_.emit();
+        return;
+    }
     resultDetails_.clear();
     try {
         IDSParseError parseError;
@@ -383,26 +522,67 @@ void IDSui::RunQueryTask() {
             resultDetails_.clear();
             queryTime = std::chrono::milliseconds(0);
         } else {
+            const auto cacheStarted      = std::chrono::steady_clock::now();
+            const auto showCacheProgress = [&](int percent) {
+                {
+                    std::lock_guard<std::mutex> lock(result_mutex_);
+                    cacheProgressMessage_ = "Preparing structure views: " + std::to_string(percent) + "%";
+                    progressPercent_      = percent;
+                }
+                cacheProgressDispatcher_.emit();
+            };
+            showCacheProgress(0);
+            const bool cacheSaved =
+                idsdb->PreparePersistentComponentViewCache(queryIDS.get(), options, showCacheProgress);
+            const auto cacheMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cacheStarted)
+                    .count();
+            const std::string cacheWarning = cacheSaved ? "" : idsdb->GetLastError();
+            {
+                std::lock_guard<std::mutex> lock(result_mutex_);
+                cacheProgressMessage_ = "Matching... Please wait.";
+                progressPercent_      = -1;
+            }
+            cacheProgressDispatcher_.emit();
             const std::vector<std::string> equivalentQueries = idsdb->GetEquivalentQueries(queryIDS.get());
             equivalentMessage                                = u8"";
             for(const std::string& equivalentQuery: equivalentQueries)
                 equivalentMessage += equivalentQuery + (equivalentQuery == equivalentQueries.back() ? "" : ", ");
             message        = "Querying...";
-            const auto tic = std::chrono::system_clock::now();
-            if(pendingShowDetails_) {
-                resultDetails_ = idsdb->MatchDetailed(queryIDS.get(), pendingQueryOptions_);
-                result.clear();
-                result.reserve(resultDetails_.size());
-                for(const IDSMatchDetail& detail: resultDetails_)
-                    result.push_back(detail.glyph);
-            } else {
-                result = idsdb->MatchQuery(queryIDS.get(), pendingQueryOptions_);
-            }
-            const auto toc = std::chrono::system_clock::now();
+            const auto tic = std::chrono::steady_clock::now();
+            resultDetails_ = idsdb->MatchDetailed(queryIDS.get(), options);
+            result.clear();
+            result.reserve(resultDetails_.size());
+            for(const IDSMatchDetail& detail: resultDetails_)
+                result.push_back(detail.glyph);
+            const auto toc = std::chrono::steady_clock::now();
             queryTime      = std::chrono::duration_cast<std::chrono::milliseconds>(toc - tic);
 
             message = std::to_string(result.size()) + " match" + (result.size() > 1 ? "es" : "") +
                 " found. Matching time: " + std::to_string(queryTime.count()) + "ms.";
+            message += " Cache stage: " + std::to_string(cacheMs) +
+                "ms; scan: " + std::to_string(profile.candidateScanUs / 1000) + "ms.";
+            if(!cacheWarning.empty()) message += " Cache not saved.";
+            std::ostringstream report;
+            report << "Query: " << queryStr
+                   << "\nIWDS: " << IWDSUnificationLevelName(idsdb->config.fuzzyMatch.unificationLevel)
+                   << "\nCache stage ms (load/build/save): " << cacheMs
+                   << "\nPersisted entries loaded: " << profile.preparedViewsLoaded
+                   << "\nCache warning: " << cacheWarning << "\nLocale order: " << localeSuffixFallbackOrder
+                   << "\nPreprocessing ms: " << profile.preprocessingUs / 1000
+                   << "\nScan ms: " << profile.candidateScanUs / 1000
+                   << "\nPrepared views ms: " << profile.preparedViewsBuildUs / 1000
+                   << "\nQuery plan ms: " << profile.queryPlanBuildUs / 1000
+                   << "\nDetails ms: " << profile.detailBuildUs / 1000
+                   << "\nStatic evaluations: " << profile.preparedMatches
+                   << "\nFixed glyph memo hits/misses: " << profile.fixedGlyphMemoHits << "/"
+                   << profile.fixedGlyphMemoMisses
+                   << "\nView fallbacks (missing/incomplete/context): " << profile.preparedMissingEntries << "/"
+                   << profile.preparedIncompleteFallbacks << "/" << profile.preparedContextSkips
+                   << "\nMissing views (raw/origin/side/other): " << profile.preparedMissingRaw << "/"
+                   << profile.preparedMissingOrigin << "/" << profile.preparedMissingSide << "/"
+                   << profile.preparedMissingOther << "\nDatabase write attempts: " << profile.databaseWriteAttempts;
+            diagnostics = report.str();
             std::sort(result.begin(), result.end(), IdeographCmp);
         }
     } catch(const std::exception& e) {
@@ -418,38 +598,44 @@ void IDSui::RunQueryTask() {
         std::lock_guard<std::mutex> lock(result_mutex_);
         result_message_         = message;
         equivalentQueryMessage_ = equivalentMessage;
+        queryDiagnostics_       = diagnostics;
     }
     dispatcher_.emit();
 }
 
 void IDSui::onQueryFinished() {
     if(worker_.joinable()) worker_.join();
+    running_ = false;
+    // queryProgress_.hide();
     std::string message;
     std::string equivalentMessage;
-    std::string resultStr;
+    std::string diagnostics;
     {
         std::lock_guard<std::mutex> lock(result_mutex_);
         message           = result_message_;
         equivalentMessage = equivalentQueryMessage_;
-        if(pendingShowDetails_) {
-            for(const IDSMatchDetail& detail: resultDetails_) {
-                resultStr += detail.glyph.toString() + "\tkind=" + IDSMatchKindName(detail.matchKind) +
-                    "\tsource=" + IDSMatchSourceName(detail.matchSource) +
-                    "\tpreprocess=" + PreprocessRulesText(detail) + "\n";
-                resultStr += "  paths: " + MatchPathsText(detail.matchPaths) + "\n";
-                resultStr += "  IDS: " + detail.matchedIDS + "\n";
-                resultStr += "  raw: " + detail.rawIDS + "\n";
-            }
-        } else {
-            for(const auto& ideograph: result)
-                resultStr += ideograph.toString() + " ";
-        }
+        diagnostics       = queryDiagnostics_;
     }
     statusBar.push(message);
+    statusBar.set_tooltip_text(diagnostics);
     equivalentQueryLabel.set_text(equivalentMessage);
-    if(!pendingShowDetails_ && !resultStr.empty()) resultStr.pop_back();
-    resultBuf->set_text(resultStr);
+    haveQueryResults_ = pendingTask_ == Task::Query;
+    if(pendingTask_ == Task::Query)
+        renderQueryResults();
+    else if(pendingTask_ == Task::Normalize)
+        resultBuf->set_text(normalizedResult_);
+    else
+        resultBuf->set_text("");
+    mainBox.set_sensitive(true);
     queryButton.set_sensitive(true);
+    entry.set_editable(true);
+    for(auto* button: inputButton)
+        button->set_sensitive(true);
+    for(auto* button: inputButton2)
+        button->set_sensitive(true);
+    menuItemFileDatabase.set_sensitive(true);
+    menuItemFileSettings.set_sensitive(true);
+    modeTabs.set_sensitive(true);
     rbFilterAll.set_sensitive(true);
     rbFilterLcSuffix.set_sensitive(true);
     rbFilterLocale.set_sensitive(true);
@@ -462,15 +648,53 @@ void IDSui::onQueryFinished() {
     cbTrackMatchPaths.set_sensitive(true);
     cbGlyphDomain.set_sensitive(true);
     unicodeBlockButton.set_sensitive(true);
-    running_ = false;
+}
+
+void IDSui::renderQueryResults() {
+    if(!haveQueryResults_ || running_) return;
+    std::string text;
+    if(cbShowDetails.get_active()) {
+        for(const IDSMatchDetail& detail: resultDetails_) {
+            text += detail.glyph.toString() + "\tkind=" + IDSMatchKindName(detail.matchKind) +
+                "\tsource=" + IDSMatchSourceName(detail.matchSource) + "\tpreprocess=" + PreprocessRulesText(detail) +
+                "\n";
+            if(cbTrackMatchPaths.get_active()) text += "  paths: " + MatchPathsText(detail.matchPaths) + "\n";
+            text += "  IDS: " + detail.matchedIDS + "\n  raw: " + detail.rawIDS + "\n";
+        }
+    } else {
+        for(const auto& glyph: result) {
+            if(!text.empty()) text += " ";
+            text += glyph.toString();
+        }
+    }
+    resultBuf->set_text(text);
+}
+
+void IDSui::onRebuildCaches() {
+    if(running_) return;
+    if(idsdb->isEmpty()) {
+        const std::string error = idsdb->GetLastError();
+        statusBar.push(error.empty() ? "Select a non-empty database before rebuilding caches." : error);
+        return;
+    }
+    Gtk::MessageDialog confirm(
+        *this, "Rebuild all caches?", false, Gtk::MESSAGE_QUESTION, Gtk::BUTTONS_OK_CANCEL, true);
+    confirm.set_secondary_text("This may take some time and updates the selected database.");
+    if(confirm.run() != Gtk::RESPONSE_OK) return;
+    pendingTask_         = Task::Rebuild;
+    pendingQueryOptions_ = GetQueryOptions();
+    running_             = true;
+    mainBox.set_sensitive(false);
+    statusBar.push("Rebuilding caches...");
+    worker_ = std::thread(&IDSui::RunQueryTask, this);
 }
 
 IDSqueryOptions IDSui::GetQueryOptions() const {
     IDSqueryOptions options;
     options.filter.ignoreOverlayStructure = cbIgnoreOverlay.get_active();
     ParseIDSOverlapMatchMode(std::string(cbOverlapMatchMode.get_active_id()), options.overlapMatchMode);
-    options.trackMatchPaths               = cbTrackMatchPaths.get_active();
-    options.strictEnclosureMatch          = cbStrictEnclosureMatch.get_active();
+    options.trackMatchPaths      = cbTrackMatchPaths.get_active();
+    options.strictEnclosureMatch = cbStrictEnclosureMatch.get_active();
     if(rbFilterLcSuffix.get_active())
         options.filter.resultFilter = IDS_RESULT_IGNORE_LC_SUFFIX;
     else if(rbFilterLocale.get_active())
@@ -550,11 +774,11 @@ void IDSui::onSelectUnicodeBlocks() {
 }
 
 void IDSui::onQueryOptionsChanged() {
-    if(running_) return;
-    onQuery();
+    if(!running_ && haveQueryResults_) statusBar.push("Options changed. Run the query to apply them.");
 }
 
 void IDSui::onInput(std::string input) {
+    if(running_) return;
     auto insertPos = entry.get_position();
     int  startPos, endPos;
     if(entry.get_selection_bounds(startPos, endPos)) {
@@ -569,20 +793,24 @@ void IDSui::onInput(std::string input) {
 }
 
 void IDSui::onMenuDatabase() {
-    auto dialog = new Gtk::Dialog("Select a database...", *this, true);
+    if(running_) return;
+    const std::string previousDB = selectedDB;
+    auto              dialog     = new Gtk::Dialog("Select a database...", *this, true);
     dialog->set_default_size(512, 368);
 
     Gtk::Box dbBox(Gtk::ORIENTATION_VERTICAL);
     dialog->get_content_area()->pack_start(dbBox, Gtk::PACK_EXPAND_WIDGET);
     Gtk::ScrolledWindow dbListBox;
     Gtk::Button         importDBbtn("Import database"), importPrivateBtn("Import private extensions"),
-        reimportPrivateBtn("Reimport private extensions"), importIWDSBtn("Import IWDS XML"), cancel("Cancel"), ok("OK");
+        reimportPrivateBtn("Reimport private extensions"), importIWDSBtn("Import IWDS XML"),
+        rebuildBtn("Rebuild all caches"), cancel("Cancel"), ok("OK");
     Gtk::ButtonBox buttonBox;
     dbBox.pack_start(dbListBox);
     dbBox.pack_start(importDBbtn, Gtk::PACK_SHRINK);
     dbBox.pack_start(importPrivateBtn, Gtk::PACK_SHRINK);
     dbBox.pack_start(reimportPrivateBtn, Gtk::PACK_SHRINK);
     dbBox.pack_start(importIWDSBtn, Gtk::PACK_SHRINK);
+    dbBox.pack_start(rebuildBtn, Gtk::PACK_SHRINK);
     dbListBox.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_ALWAYS);
     dbListBox.add(dbList);
     dbBox.pack_start(buttonBox, Gtk::PACK_SHRINK);
@@ -594,27 +822,31 @@ void IDSui::onMenuDatabase() {
     importPrivateBtn.signal_clicked().connect([this]() { onSelectPrivateDBfile(false); });
     reimportPrivateBtn.signal_clicked().connect([this]() { onSelectPrivateDBfile(true); });
     importIWDSBtn.signal_clicked().connect(sigc::mem_fun(*this, &IDSui::onSelectIWDSFile));
+    rebuildBtn.signal_clicked().connect([dialog]() { dialog->response(Gtk::RESPONSE_APPLY); });
     cancel.signal_clicked().connect([dialog]() { dialog->response(Gtk::RESPONSE_CANCEL); });
     ok.signal_clicked().connect([dialog]() { dialog->response(Gtk::RESPONSE_OK); });
     // dialog->signal_delete_event().connect(
     //     sigc::mem_fun(this, &IDSui::onDBdialogDeleted));
     ReadDatabase();
     int result = dialog->run();
-    if(result == Gtk::RESPONSE_OK) {
+    if(result == Gtk::RESPONSE_OK || result == Gtk::RESPONSE_APPLY) {
         std::unique_ptr<IDSdatabase> newDB(new IDSdatabase(selectedDB));
-        newDB->config.fuzzyMatch.unificationLevel = unificationLevel;
+        newDB->config.fuzzyMatch.unificationLevel            = unificationLevel;
         newDB->config.fuzzyMatch.excludeNonEquivalentSameIDS = excludeNonEquivalentSameIDS;
         ParseLocaleSuffixFallbackOrder(localeSuffixFallbackOrder, newDB->config.fuzzyMatch.localeSuffixFallbackOrder);
-        newDB->config.fuzzyMatch.defaultRegion    = defaultRegion;
+        newDB->config.fuzzyMatch.defaultRegion = defaultRegion;
         // std::cout << "Read OK" << std::endl;
         idsdb = std::move(newDB);
         WriteConfigFile();
         // std::cout << "Delete OK" << std::endl;
-    }
+    } else
+        selectedDB = previousDB;
     delete dialog;
+    if(result == Gtk::RESPONSE_APPLY) onRebuildCaches();
 }
 
 void IDSui::onMenuSettings() {
+    if(running_) return;
     auto dialog = new Gtk::Dialog("Settings", *this, true);
 
     Gtk::Box dbBox(Gtk::ORIENTATION_VERTICAL), findFBox(Gtk::ORIENTATION_VERTICAL),
@@ -632,8 +864,8 @@ void IDSui::onMenuSettings() {
     Gtk::Frame       findFrame("Querying Settings"), displayFrame("Display Settings");
     Gtk::CheckButton symFallback("Character fallback"), suffixRisAltForm("Suffix \"r\" is an alternate ideograph"),
         excludeNonEquivalentSameIDS("Exclude non-equivalent same-IDS variants");
-    Gtk::Entry       defaultRegion, localeSuffixOrder, fontCfg;
-    Gtk::SpinButton  querySize, resultSize;
+    Gtk::Entry                    defaultRegion, localeSuffixOrder, fontCfg;
+    Gtk::SpinButton               querySize, resultSize;
     Glib::RefPtr<Gtk::Adjustment> queryAdj, resultAdj;
     Gtk::Label      defaultRegionLabel("Default glyphs' region: "),
         localeSuffixOrderLabel("Locale suffix fallback order (>, = same level, . = no suffix): "),
@@ -691,18 +923,18 @@ void IDSui::onMenuSettings() {
             delete dialog;
             return;
         }
-        IDSdbConfig& activeConfig             = idsdb->config;
-        activeConfig.misc.symFallback         = symFallback.get_active();
-        activeConfig.misc.suffixRisAltForm    = suffixRisAltForm.get_active();
-        this->excludeNonEquivalentSameIDS     = excludeNonEquivalentSameIDS.get_active();
-        this->defaultRegion                   = defaultRegion.get_text();
-        this->localeSuffixFallbackOrder       = localeSuffixOrder.get_text();
-        activeConfig.fuzzyMatch.defaultRegion = this->defaultRegion;
+        IDSdbConfig& activeConfig                           = idsdb->config;
+        activeConfig.misc.symFallback                       = symFallback.get_active();
+        activeConfig.misc.suffixRisAltForm                  = suffixRisAltForm.get_active();
+        this->excludeNonEquivalentSameIDS                   = excludeNonEquivalentSameIDS.get_active();
+        this->defaultRegion                                 = defaultRegion.get_text();
+        this->localeSuffixFallbackOrder                     = localeSuffixOrder.get_text();
+        activeConfig.fuzzyMatch.defaultRegion               = this->defaultRegion;
         activeConfig.fuzzyMatch.excludeNonEquivalentSameIDS = this->excludeNonEquivalentSameIDS;
-        activeConfig.fuzzyMatch.localeSuffixFallbackOrder = parsedLocaleOrder;
-        queryFontSize                         = querySize.get_value();
-        resultFontSize                        = resultSize.get_value();
-        this->fontCfg                         = fontCfg.get_text();
+        activeConfig.fuzzyMatch.localeSuffixFallbackOrder   = parsedLocaleOrder;
+        queryFontSize                                       = querySize.get_value();
+        resultFontSize                                      = resultSize.get_value();
+        this->fontCfg                                       = fontCfg.get_text();
         Pango::FontDescription queryFontCfg, resultFontCfg;
         queryFontCfg.set_family(this->fontCfg);
         queryFontCfg.set_size(queryFontSize * PANGO_SCALE);
@@ -719,7 +951,7 @@ void IDSui::onMenuAbout() {
     dialog->set_default_size(512, -1);
     Gtk::Box dbBox(Gtk::ORIENTATION_VERTICAL);
     dialog->get_content_area()->pack_start(dbBox, Gtk::PACK_SHRINK);
-    Gtk::Label  about;
+    Gtk::Label about;
     about.set_markup("Han Ideograph Finder, Version " IDS4C_VERSION_STRING "\n"
         IDS4C_COPYRIGHT " Licensed under the Apache License, Version 2.0.\n"
         "\n"
@@ -743,7 +975,12 @@ void IDSui::onMenuAbout() {
 }
 
 void IDSui::onExit() {
+    if(worker_.joinable()) worker_.join();
     hide();
+}
+
+IDSui::~IDSui() {
+    progressTimer_.disconnect();
     if(worker_.joinable()) worker_.join();
 }
 
@@ -801,7 +1038,8 @@ ShowDialog:
         try {
             const IDSImportStageCallback showStage = [&](IDSimportStage stage) {
                 r5label.set_text(IDSImportStageName(stage));
-                while(Gtk::Main::events_pending()) Gtk::Main::iteration();
+                while(Gtk::Main::events_pending())
+                    Gtk::Main::iteration();
             };
             const int importResult = parseDB->ImportDB(filename, selectedMode, showStage);
             if(importResult != 0) {
@@ -862,10 +1100,11 @@ void IDSui::onSelectPrivateDBfile(bool replaceExisting) {
         return;
     }
 
-    const IDSdbFormat formatType = format.get_active_id() == "yibai" ? IDSDB_YIBAI : IDSDB_DEFAULT;
-    const IDSImportStageCallback showStage = [&](IDSimportStage stage) {
+    const IDSdbFormat            formatType = format.get_active_id() == "yibai" ? IDSDB_YIBAI : IDSDB_DEFAULT;
+    const IDSImportStageCallback showStage  = [&](IDSimportStage stage) {
         formatLabel.set_text(IDSImportStageName(stage));
-        while(Gtk::Main::events_pending()) Gtk::Main::iteration();
+        while(Gtk::Main::events_pending())
+            Gtk::Main::iteration();
     };
     const int importResult = replaceExisting
         ? idsdb->ReimportPrivateDB(fileDialog.get_filename(), formatType, showStage)

@@ -272,6 +272,7 @@ std::string IDSimportReport::Summary() const {
 
 
 bool IDSdatabase::ImportIWDSXml(std::string filename) {
+    if(!CheckDatabaseWriteAllowed()) return false;
     tinyxml2::XMLDocument    document;
     const tinyxml2::XMLError loadResult = document.LoadFile(filename.c_str());
     if(loadResult != tinyxml2::XML_SUCCESS) {

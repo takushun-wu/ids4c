@@ -2,6 +2,12 @@
 
 [中文](python-api-zh.md)
 
+## IDS normalization in 0.5.0
+
+`database.normalize_ids(ids4c.parse("⿰⿱十一也"), equivalence="ignore_suffix", find_root=True, output_hv_extracted=False, max_results=8, unresolved_operation="keep")` returns a result with `candidates` and `complete`. Equivalence supports `strict`, `ignore_unique`, `ignore_suffix`, and `ignore_ivs`; unresolved operations support `keep` or `drop`. Root glyphs retain their actual suffixes and IVS.
+
+Use `database.prepare_component_views(options, persist=True)` to explicitly prepare persistent structural views. See the [IDS equivalence reference](equal.md) (Chinese) for directional rules and limitations.
+
 This document describes the Python binding. For building, Python-version/toolchain compatibility, runtime databases, and data sources, see the root [README.md](../README.md). For query syntax, see [query-syntax.md](query-syntax.md).
 
 ## Import the module

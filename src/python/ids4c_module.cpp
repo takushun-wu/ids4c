@@ -16,6 +16,7 @@ namespace py = pybind11;
 
 namespace {
 
+
 // Python 对象拥有一棵独立的 IDS 树；复制时深拷贝，避免暴露 C++ 内部所有权。
 class IDSNodeHandle {
 private:
@@ -103,6 +104,7 @@ public:
         switch(static_cast<const SearchExpression*>(node_.get())->GetMode()) {
         case SEARCH_EXPRESSION_ANY:    return "any";
         case SEARCH_EXPRESSION_EXCEPT: return "except";
+        case SEARCH_EXPRESSION_MATCH_ALL: return "all";
         default:                       return "all";
         }
     }
@@ -273,6 +275,11 @@ struct MatchDetailInfo {
     }
 };
 
+struct NormalizeResultInfo {
+    std::vector<IDSNodeHandle> candidates;
+    bool complete=true;
+};
+
 struct QueryResultInfo {
     std::vector<std::string> equivalent_syntax;
     std::vector<MatchDetailInfo> matches;
@@ -427,7 +434,15 @@ PYBIND11_MODULE(ids4c, module) {
         .def_readwrite("filter", &IDSqueryOptions::filter)
         .def_readwrite("overlap_match_mode", &IDSqueryOptions::overlapMatchMode)
         .def_readwrite("strict_enclosure_match", &IDSqueryOptions::strictEnclosureMatch)
-        .def_readwrite("track_match_paths", &IDSqueryOptions::trackMatchPaths);
+        .def_readwrite("track_match_paths", &IDSqueryOptions::trackMatchPaths)
+        .def_readwrite("precompile_query_plan", &IDSqueryOptions::precompileQueryPlan)
+        .def_readwrite("cache_component_views", &IDSqueryOptions::cacheComponentViews)
+        .def_readwrite("prepare_structure_views", &IDSqueryOptions::prepareStructureViews)
+        .def_readwrite("use_component_index", &IDSqueryOptions::useComponentIndex)
+        .def_readwrite("early_search_stroke_prune", &IDSqueryOptions::earlySearchStrokePrune)
+        .def_readwrite("use_search_presence_prefilter", &IDSqueryOptions::useSearchPresencePrefilter)
+        .def_readwrite("use_search_view_index", &IDSqueryOptions::useSearchViewIndex)
+        .def_readwrite("cache_search_states", &IDSqueryOptions::cacheSearchStates);
 
     py::class_<IDSFuzzyMatchOptions>(module, "FuzzyMatchOptions")
         .def(py::init<>())
@@ -497,6 +512,9 @@ PYBIND11_MODULE(ids4c, module) {
         .def_readonly("match_paths", &MatchDetailInfo::match_paths)
         .def("to_dict", &MatchDetailInfo::to_dict);
 
+    py::class_<NormalizeResultInfo>(module,"NormalizeResult")
+        .def_readonly("candidates",&NormalizeResultInfo::candidates)
+        .def_readonly("complete",&NormalizeResultInfo::complete);
     py::class_<QueryResultInfo>(module, "QueryResult")
         .def_readonly("equivalent_syntax", &QueryResultInfo::equivalent_syntax)
         .def_readonly("matches", &QueryResultInfo::matches)
@@ -555,6 +573,24 @@ PYBIND11_MODULE(ids4c, module) {
         .def("ids", [](DatabaseHandle& database, py::handle glyph, bool ignore_suffix) {
             return ConvertOwnedNodes(database.get().GetIDSOwned(GlyphFromObject(glyph), ignore_suffix));
         }, py::arg("glyph"), py::arg("ignore_suffix") = false)
+        .def("normalize_ids", [](DatabaseHandle& database,const IDSNodeHandle& node,const std::string& equivalence,
+            bool find_root,bool output_hv_extracted,size_t max_results,const std::string& unresolved_operation) {
+            IDSNormalizeOptions options;
+            if(equivalence=="strict") options.equivalence=IDSNormalizeEquivalence::Strict;
+            else if(equivalence=="ignore_unique") options.equivalence=IDSNormalizeEquivalence::IgnoreUnique;
+            else if(equivalence=="ignore_suffix") options.equivalence=IDSNormalizeEquivalence::IgnoreSuffix;
+            else if(equivalence=="ignore_ivs") options.equivalence=IDSNormalizeEquivalence::IgnoreIVS;
+            else throw std::invalid_argument("equivalence must be strict, ignore_unique, ignore_suffix or ignore_ivs");
+            options.findRoot=find_root;
+            options.outputHVExtracted=output_hv_extracted;
+            options.maxResults=max_results;
+            if(unresolved_operation=="keep") options.unresolvedOperation=IDSUnresolvedOperation::Keep;
+            else if(unresolved_operation=="drop") options.unresolvedOperation=IDSUnresolvedOperation::Drop;
+            else throw std::invalid_argument("unresolved_operation must be keep or drop");
+            auto normalized=database.get().NormalizeIDS(node.get(),options);
+            return NormalizeResultInfo{ConvertOwnedNodes(std::move(normalized.candidates)),normalized.complete};
+        },py::arg("node"),py::arg("equivalence")="strict",py::arg("find_root")=false,
+            py::arg("output_hv_extracted")=false,py::arg("max_results")=1,py::arg("unresolved_operation")="keep")
         .def("hv_extract", [](DatabaseHandle& database, const IDSNodeHandle& node, bool first_layer,
             bool preserve_ambiguous, size_t maximum) {
             bool truncated = false;
@@ -565,6 +601,15 @@ PYBIND11_MODULE(ids4c, module) {
         .def("equivalent_queries", [](DatabaseHandle& database, const IDSNodeHandle& query) {
             return database.get().GetEquivalentQueries(query.get());
         })
+        .def("rebuild_all_caches", [](DatabaseHandle& database,const IDSqueryOptions& options) {
+            if(!database.get().RebuildAllCaches(options)) throw std::runtime_error(database.get().GetLastError());
+        },py::arg("options") = IDSqueryOptions())
+        .def("prepare_component_views", [](DatabaseHandle& database, const IDSqueryOptions& options,bool persist) {
+            if(persist) {
+                if(!database.get().PreparePersistentComponentViewCache(options))
+                    throw std::runtime_error(database.get().GetLastError());
+            } else database.get().PrepareComponentViewCache(options);
+        }, py::arg("options") = IDSqueryOptions(),py::arg("persist") = false)
         .def("match", &MatchGlyphs, py::arg("query"), py::arg("options") = IDSqueryOptions())
         .def("match_detailed", &MatchDetails, py::arg("query"), py::arg("options") = IDSqueryOptions())
         .def("query", [](DatabaseHandle& database, const IDSNodeHandle& query, const IDSqueryOptions& options) {

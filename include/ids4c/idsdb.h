@@ -7,6 +7,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <stack>
 #include <string>
 #include <unordered_map>
@@ -27,6 +28,23 @@
  * IDSdatabase 不承诺同一实例上的并发修改或并发查询，上层应使用外部同步。
  */
 typedef enum { IDSDB_DEFAULT, IDSDB_YIBAI } IDSdbFormat;
+
+enum class IDSNormalizeEquivalence { Strict, IgnoreUnique, IgnoreSuffix, IgnoreIVS };
+enum class IDSUnresolvedOperation { Keep, Drop };
+
+struct IDSNormalizeOptions {
+    IDSNormalizeEquivalence equivalence = IDSNormalizeEquivalence::Strict;
+    bool findRoot = false;
+    bool outputHVExtracted = false;
+    size_t maxResults = 1;
+    IDSUnresolvedOperation unresolvedOperation = IDSUnresolvedOperation::Keep;
+};
+
+struct IDSNormalizeResult {
+    IDSOwnerList candidates;
+    // false 表示内部组合上限阻止了穷尽；maxResults 仅限制最终返回数量。
+    bool complete = true;
+};
 
 // 完整重新导入可跳过加载将被覆盖的旧库；私有库导入仍须加载现有库。
 enum class IDSdbOpenMode { LoadExisting, StartEmpty };
@@ -170,6 +188,43 @@ bool ParseIDSOverlapMatchMode(const std::string& value, IDSOverlapMatchMode& mod
 // 可选的查询诊断；时间为累计微秒，计数在同一次 MatchQuery/MatchDetailed 调用中累加。
 // 由调用方持有，查询期间通过 IDSqueryOptions::profile 借用；不启用时不读取时钟。
 struct IDSQueryProfile {
+    uint64_t preparedViewsLoadUs = 0;
+    uint64_t preparedViewsSaveUs = 0;
+    size_t preparedViewsLoaded = 0;
+    uint64_t preparedViewsBuildUs = 0;
+    size_t preparedViewEntries = 0;
+    size_t preparedViewIncomplete = 0;
+    size_t preparedMatches = 0;
+    size_t preparedFallbacks = 0;
+    size_t preparedMissingEntries = 0;
+    size_t preparedIncompleteFallbacks = 0;
+    size_t preparedMissingRaw = 0;
+    size_t preparedMissingOrigin = 0;
+    size_t preparedMissingSide = 0;
+    size_t preparedMissingOther = 0;
+    size_t preparedContextSkips = 0;
+    size_t fixedGlyphMemoHits = 0;
+    size_t fixedGlyphMemoMisses = 0;
+    size_t databaseWriteAttempts = 0;
+    uint64_t queryPlanBuildUs = 0;
+    size_t queryPlanEntries = 0;
+    size_t queryPlanViews = 0;
+    size_t queryPlanHits = 0;
+    size_t queryPlanFallbacks = 0;
+    bool verbose = false;
+    // 顺序：Structure、Full、Corner、Vertical、ThreeSided、Overlay。
+    size_t queryLayoutHits[6] = {};
+    size_t queryLayoutFallbacks[6] = {};
+    size_t queryPlanNoUseful = 0, queryPlanContext = 0, queryPlanMissing = 0, queryPlanIncomplete = 0;
+    std::vector<std::string> preparedProgramDiagnostics;
+    size_t componentViewEntries = 0;
+    size_t componentViewViews = 0;
+    size_t componentViewHits = 0;
+    size_t componentViewMisses = 0;
+    size_t componentViewFallbacks = 0;
+    size_t componentViewRootEntries = 0;
+    size_t componentViewRootViews = 0;
+    size_t componentViewRootHits = 0;
     uint64_t preprocessingUs = 0;
     uint64_t sameIDSUs = 0;
     uint64_t candidateIndexUs = 0;
@@ -181,9 +236,16 @@ struct IDSQueryProfile {
     size_t indexAttempts = 0;
     size_t indexedPasses = 0;
     size_t indexedCandidates = 0;
+    std::vector<std::string> indexDiagnostics;
     size_t visitedGlyphs = 0;
     size_t evaluatedGlyphs = 0;
     size_t entryMatchAttempts = 0;
+    size_t earlyStrokePrunedEntries = 0;
+    size_t searchTermPrefilterAttempts = 0;
+    size_t searchTermPresenceChecks = 0;
+    size_t searchTermPrefilterRejects = 0;
+    size_t recursiveSearchCalls = 0;
+    size_t recursiveMatchCalls = 0;
     size_t detailedGlyphs = 0;
 };
 
@@ -194,6 +256,24 @@ typedef struct {
     bool strictEnclosureMatch = false;
     // 关闭后仍返回匹配详情，但跳过路径递归和 HV 范围追踪。
     bool trackMatchPaths = true;
+    // 查询侧结构视图的内存预编译；关闭可与原匹配路径作对照。
+    bool precompileQueryPlan = true;
+    // 在数据库对象内复用精确部件／表达式的完整 H/V 视图，变更后失效。
+    bool cacheComponentViews = true;
+    // 为可证明覆盖完整的结构查询预建候选视图，匹配时不再重新推导这些规则。
+    bool prepareStructureViews = true;
+    // 关闭一级部件倒排，用于与完整扫描比较结果。
+    bool useComponentIndex = true;
+    // 实验性必要条件预筛，默认关闭；当前仅适用于 none 和多个固定字形。
+    bool earlySearchStrokePrune = false;
+    // 对照开关：关闭只跳过逐项 presence 预检，最终消费式 IDSsearch 不变。
+    bool useSearchPresencePrefilter = true;
+    // 同步在查询线程调用；total=0 表示不可量化阶段。回调不得重入数据库。
+    std::function<void(const std::string&, size_t, size_t)> progress;
+    // 实验性内存视图覆盖诊断；尚不额外排除候选，默认关闭。
+    bool useSearchViewIndex = false;
+    // 实验性的 search 条件/存在性/失败缓存；收益依查询而异，默认关闭。
+    bool cacheSearchStates = false;
     IDSQueryProfile* profile = nullptr;
 } IDSqueryOptions;
 
@@ -316,6 +396,7 @@ enum class IDSimportStage {
     ComponentIndex,
     StrokeCache,
     Saving,
+    StructureViews,
     Complete,
 };
 using IDSImportStageCallback = std::function<void(IDSimportStage)>;
@@ -406,36 +487,114 @@ private:
     std::string                                                 _lastError;
 
     std::unordered_set<Ideograph, Ideograph_Hash>                           _cache_BasicIdeo;
+    // 仅由原始定义收集：完整部件（含后缀）在指定包围方向实际作为包围部件的实例。
+    std::unordered_map<IDCtype, std::unordered_set<std::string>> _cache_EnclosureComponents;
     std::unordered_map<Ideograph, std::vector<VSandSuffix>, Ideograph_Hash> _cache_IdeoSuffixLookup;
+    // 精确字形解析结果按 ignoreSuffix / noFallback / 忽略交叠分槽；只借用当前数据库节点。
+    mutable std::array<std::unordered_map<Ideograph,std::vector<IDS*>,Ideograph_Hash>,8> _definitionLookupCache;
+    mutable size_t _definitionLookupCount = 0;
+    mutable bool _definitionLookupValid = false;
+    mutable bool _definitionLookupSymFallback = true;
+    mutable bool _definitionLookupSuffixR = false;
+    mutable std::string _definitionLookupRegion;
+    mutable std::vector<std::string> _definitionLookupOrder;
+    mutable std::vector<std::vector<std::string>> _definitionLookupGroups;
+    size_t _queryReadDepth = 0;
 
     std::unordered_set<Ideograph, Ideograph_Hash> _iterStack;
     // Query-local bindings for <var=...>. They are cleared for every candidate glyph.
     VariableBindings _variableBindings;
     // Query-local memoization for fixed single-term component searches.
     std::unordered_map<std::string, bool> _searchTermMemo;
+    bool _cacheSearchStates = false;
+    bool _useSearchPresencePrefilter = true;
+    std::unordered_map<std::string, std::shared_ptr<std::vector<IDSOwnerList>>> _searchPlans;
+    std::unordered_map<std::string, bool> _searchPresence;
+    std::unordered_set<std::string> _searchFailures;
+    std::unordered_map<std::string, size_t> _searchTermPrevalence;
+    void ClearSearchStateCaches();
+    std::string SearchStateKey(IDS* candidate, const IDSOwnerList& terms) const;
+    bool MatchSearchTermsUncached(IDS* candidate, const IDSOwnerList& terms);
+    struct FixedGlyphKey {
+        Ideograph glyph;
+        std::string origin;
+        size_t query = 0, budget = 0;
+        bool alternative = false, derived = false, structural = false;
+        bool operator==(const FixedGlyphKey& other) const {
+            return glyph == other.glyph && origin == other.origin && query == other.query &&
+                budget == other.budget && alternative == other.alternative && derived == other.derived && structural == other.structural;
+        }
+    };
+    struct FixedGlyphKeyHash {
+        size_t operator()(const FixedGlyphKey& key) const {
+            size_t value = Ideograph_Hash{}(key.glyph);
+            const auto append = [&](size_t part) { value ^= part+0x9e3779b9+(value<<6)+(value>>2); };
+            append(std::hash<std::string>{}(key.origin));
+            append(key.query);
+            append(key.budget);
+            append(key.alternative);
+            append(key.derived);
+            append(key.structural);
+            return value;
+        }
+    };
+    // 查询编号不复用，避免查询计划淘汰后的指针地址复用污染判定。
+    size_t _nextFixedQueryId = 1;
+    // 固定结构子式的独立字形判定；第二个值还原原判定留下的展开预算。
+    std::unordered_map<FixedGlyphKey,std::pair<bool,size_t>,FixedGlyphKeyHash> _fixedGlyphMatches;
     // 等价查询预处理的临时溯源；按表达式文本索引，不写入 SQLite。
     std::unordered_map<std::string, std::vector<IDSPreprocessRule>> _queryPreprocessRules;
     // 无统合时用于快速判断“候选树的最大笔画数不足以满足查询下界”。
     std::unordered_map<std::string, uint32_t>        _strokeMaximumCache;
+    std::unordered_map<std::string, uint32_t>        _searchStrokeMinimumCache;
     std::unordered_map<std::string, StrokeCountRange> _strokeRangeCache;
     // Active only while Match() evaluates a query with overlay filtering enabled.
     bool        _ignoreOverlayStructureForMatch = false;
     bool        _constrainOverlapForMatch = false;
     bool        _strictEnclosureMatchForMatch = false;
+    bool        _matchingHVEnclosureView = false;
+    bool        _structuralPartMatch = false;
+    // 临时交叠视图可逐层组合，但循环定义不能再次进入同一交叠节点。
+    std::unordered_set<const Pattern*> _overlayLayoutStack;
+    std::unordered_map<const Pattern*, std::string> _overlayLayoutSources;
+    std::unordered_set<std::string> _structureLayoutStack;
+    size_t _structureLayoutBudget = 0;
+    struct QueryPlan;
+    std::shared_ptr<QueryPlan> _queryPlan;
+    bool _compilingQueryPlan = false;
+    bool _queryPlanIncomplete = false;
+    struct ComponentViewCache;
+    std::shared_ptr<ComponentViewCache> _componentViewCache;
+    std::shared_ptr<ComponentViewCache> _retainedComponentViews;
+    struct PreparedStructureCache;
+    struct PreparedStructureProgram;
+    std::shared_ptr<PreparedStructureCache> _preparedStructureCache;
+    std::shared_ptr<PreparedStructureProgram> _activePreparedProgram;
+    std::unordered_map<const Pattern*,std::shared_ptr<PreparedStructureProgram>> _activePreparedNodes;
+    IDS* _activePreparedQuery = nullptr;
+    IDSQueryProfile* _activePreparedProfile = nullptr;
+    bool _buildingPreparedViews = false;
+    bool _preparedViewIncomplete = false;
     IDSdbFormat _format                         = IDSDB_DEFAULT;
     std::string _idsDataSignature;
+    std::string _structureViewDataSignature;
 
     bool LoadSqliteDatabase(const std::string& filename);
     bool SaveSqliteDatabase(const std::string& filename);
     bool UpgradeComponentIndexSqlite(const std::string& filename, bool hasLegacyIndex);
     bool SaveStrokeCountCache(const std::string& filename);
+    bool CheckDatabaseWriteAllowed();
     bool LoadUnifiableSqlite(const std::string& filename);
     bool SaveUnifiableSqlite(const std::string& filename);
     void BuildUnificationGroupIndexes();
     void BuildUnificationIDSGroupIndexes();
     void BuildDirectComponentIndex();
-    bool FindIndexedSearchCandidates(IDS* query, IdeographSet& candidates);
-    bool FindRawLiteralSearchCandidates(IDS* query, IdeographSet& candidates) const;
+    bool FindIndexedSearchCandidates(IDS* query, IdeographSet& candidates, IDSQueryProfile* profile = nullptr,
+        bool useViews = false);
+    bool FindViewSearchCandidates(IDS* query, IdeographSet& candidates, IDSQueryProfile* profile);
+    bool FindRawLiteralSearchCandidates(IDS* query, IdeographSet& candidates);
+    size_t EstimateSearchTermPrevalence(IDS* term);
+    std::vector<Ideograph> ComponentSearchSeeds(const Ideograph& glyph);
 
     void           MakeStrokeDB();
     void           MakeStrokeRevDB();
@@ -443,6 +602,7 @@ private:
     StrokeCountSet CalculateStrokeCounts(IDS* ids, std::unordered_set<Ideograph, Ideograph_Hash>& recursionStack);
     StrokeCountSet   GetStrokeCounts(IDS* ids);
     StrokeCountRange GetStrokeRange(IDS* ids);
+    uint32_t         GetSearchMatchStrokeMinimum(IDS* ids);
     bool             HasDisjointStrokeRange(IDS* candidate, IDS* query);
     bool             MatchStrokeCount(IDS* ids, SearchParam* query);
     bool           AddRawIDS(Ideograph ideo, IDSOwner ids, std::string uniqueSeparator = "");
@@ -469,6 +629,8 @@ private:
         IDS* ids, bool firstLayer, bool preserveAmbiguousGlyphs, size_t maximum, bool& truncated);
     // 从当前查询缓存中查找；构建缓存时会临时指向原始 IDS。
     std::vector<IDS*> FindIDS(Ideograph ideo, bool ignoreSuffix = false, bool noFallback = false) const;
+    std::vector<IDS*> ResolveIDSUncached(Ideograph ideo, bool ignoreSuffix, bool noFallback) const;
+    void ClearDefinitionLookupCache() const;
     bool              HasSuffixVariants(Ideograph ideo);
     bool              MatchesCustomGlyphRange(
         const Ideograph& ideograph, const IDSCustomGlyphRange& range) const;
@@ -480,6 +642,12 @@ private:
     bool     IsSingleStrokeIdeograph(const Ideograph& ideograph);
     // <search=单笔画> 可以命中 #(...) 中作为独立 token 出现的笔画字形。
     bool     MatchSingleStrokeToken(const Stroke_Data& token, const Ideograph& query);
+    std::unordered_map<Ideograph,std::unordered_set<std::string>,Ideograph_Hash> _singleStrokeSignatures;
+    std::unordered_map<Ideograph,std::vector<Ideograph>,Ideograph_Hash> _singleStrokeAliases;
+    void ClearSingleStrokeCaches();
+    std::unordered_set<std::string> SingleStrokeSignatures(const Ideograph& glyph);
+    std::unordered_set<std::string> StrokeSignatures(Stroke* stroke);
+    std::vector<Ideograph> SingleStrokeAliases(const Ideograph& glyph);
     bool     MatchSingleStrokeSearchTerm(Stroke* stroke, const Ideograph& query);
     bool     ContainsOverlay(IDS* ids) const;
     void     AppendSameIDSMatches(IDS* ids, const IDSqueryOptions& options, std::vector<Ideograph>& output);
@@ -510,9 +678,132 @@ private:
     bool MatchStroke(IDS* idsInDB, IDS* ids);
     bool MatchPattern(IDS* idsInDB, IDS* ids, bool surroundEqual);
     bool MatchPatternPair(Pattern* pidsInDB, Pattern* pids, bool surroundEqual);
-    bool MatchReassociatedEnclosure(Pattern* pidsInDB, Pattern* pids);
-    bool MatchInternalEnclosureReassociation(Pattern* pidsInDB, Pattern* pids);
-    bool MatchApproximateEnclosureLayout(Pattern* candidate, Pattern* query);
+    bool MatchReassociatedEnclosure(Pattern* pidsInDB, Pattern* pids,
+        std::vector<IDSMatchPath>* paths = nullptr, const std::string& candidatePath = "root",
+        const std::string& queryPath = "root");
+    bool MatchInternalEnclosureReassociation(Pattern* pidsInDB, Pattern* pids,
+        std::vector<IDSMatchPath>* paths = nullptr, const std::string& candidatePath = "root",
+        const std::string& queryPath = "root");
+    bool IsEnclosureBoundaryStroke(IDS* ids) const;
+    IDSOwner UnwrapOwnEnclosureOrigin(IDS* wrapper, Pattern* inner, IDCtype axis) const;
+    // 全包围逆推优先选择重复／例外外框的三段视图，否则才考虑单笔画外提。
+    bool IsFullEnclosureBridge(IDS* wrapper, IDS* a, IDS* b, IDCtype axis) const;
+    bool HasEnclosureUnitCode(IDS* unit, uint32_t codepoint) const;
+    bool IsRepeatEnclosureFrame(IDS* unit) const;
+    struct EnclosurePathMapping {
+        std::string from;
+        std::vector<std::string> to;
+    };
+    using EnclosureViewVisitor = std::function<bool(Pattern*, const std::vector<EnclosurePathMapping>&)>;
+    enum class QueryLayoutKind { Structure, Full, Corner, Vertical, ThreeSided, Overlay };
+    struct ComponentView {
+        IDSOwner tree;
+        std::vector<EnclosurePathMapping> mapping;
+        std::vector<std::string> structureContext;
+        std::vector<std::string> overlayContext;
+        size_t costBeforeEmit = 0;
+        bool replayable = true;
+    };
+    struct ComponentViewScope {
+        IDSdatabase& database;
+        std::shared_ptr<ComponentViewCache> previous;
+        ComponentViewScope(IDSdatabase& database, const IDSqueryOptions& options);
+        ~ComponentViewScope();
+    };
+    struct PreparedStructureScope {
+        IDSdatabase& database;
+        IDS* previousQuery;
+        IDSQueryProfile* previousProfile;
+        std::shared_ptr<PreparedStructureProgram> previousProgram;
+        std::unordered_map<const Pattern*,std::shared_ptr<PreparedStructureProgram>> previousNodes;
+        PreparedStructureScope(IDSdatabase& database, IDS* query, const IDSqueryOptions& options);
+        ~PreparedStructureScope();
+    };
+    void BuildPreparedStructureAxis(IDCtype axis, IDSQueryProfile* profile,
+        const std::function<void(int)>& progress = {});
+    std::shared_ptr<PreparedStructureProgram> CompilePreparedStructureQuery(IDS* query);
+    bool MatchSharedStructureQueries(const IDSOwnerList& alternatives, const IDSqueryOptions& options,
+        std::vector<Ideograph>& matches);
+    bool MatchPreparedStructure(Pattern* candidate, Pattern* query, bool& handled);
+    bool CanMemoizeFixedGlyphMatch() const;
+    std::optional<FixedGlyphKey> FixedGlyphMatchKey(IDS* candidate,IDS* query) const;
+    size_t ComponentViewEpoch() const;
+    void DiscardPreparationScratchViews();
+    std::string StructureViewCacheSignature(const IDSqueryOptions& options);
+    bool LoadStructureViewCache(const std::string& signature, IDSQueryProfile* profile);
+    bool SaveStructureViewCache(const std::string& signature, IDSQueryProfile* profile);
+    std::vector<ComponentView> CollectComponentViews(IDS* node, IDCtype axis, bool inverse,
+        const std::string& sourcePath, QueryLayoutKind kind = QueryLayoutKind::Structure,
+        bool* complete = nullptr);
+    bool VisitComponentLayouts(QueryLayoutKind kind, Pattern* node, IDCtype axis, bool inverse,
+        const std::string& sourcePath, const EnclosureViewVisitor& visitor);
+    bool GenerateComponentLayouts(QueryLayoutKind kind, IDS* node, IDCtype axis, bool inverse,
+        const std::string& sourcePath, const EnclosureViewVisitor& visitor);
+    IDS* ResolveComponentViewPath(IDS* node, const std::string& path) const;
+    void NoteComponentViewNode(const std::string& key);
+    void InvalidateComponentViewRecording();
+    void ClearComponentViewCache();
+    void PrepareComponentViews(IDS* query);
+    bool HasCachedAtomicComponent(IDS* node, IDCtype axis, bool inverse) const;
+    std::string ComponentViewKey(IDS* node, IDCtype axis, bool inverse) const;
+    struct QueryPlanScope {
+        IDSdatabase& database;
+        std::shared_ptr<QueryPlan> previous;
+        QueryPlanScope(IDSdatabase& database, bool enabled);
+        ~QueryPlanScope();
+    };
+    void PrepareQueryPlan(IDS* query, const IDSqueryOptions& options);
+    bool VisitQueryLayouts(QueryLayoutKind kind, Pattern* query, IDCtype axis,
+        const std::string& sourcePath, const EnclosureViewVisitor& visitor);
+    bool GenerateQueryLayouts(QueryLayoutKind kind, Pattern* query, IDCtype axis,
+        const std::string& sourcePath, const EnclosureViewVisitor& visitor);
+    std::string QueryLayoutKey(QueryLayoutKind kind, Pattern* query, IDCtype axis) const;
+    // 定向、有限的多层视图组合；路径在每次组合后还原到原始定义。
+    bool VisitStructureLayouts(IDS* node, IDCtype axis, bool inverse,
+        const std::string& sourcePath, const EnclosureViewVisitor& visitor);
+    bool RemapStructurePath(const std::string& path, const std::vector<EnclosurePathMapping>& mapping,
+        std::vector<std::string>& targets) const;
+    bool ComposeStructureMappings(std::vector<EnclosurePathMapping>& mapping,
+        const std::vector<EnclosurePathMapping>& source) const;
+    bool MatchStructureLayouts(Pattern* candidate, Pattern* query, std::vector<IDSMatchPath>* paths = nullptr,
+        const std::string& candidatePath = "root", const std::string& queryPath = "root");
+    // 三边包围的跨轴拆分共用于直接匹配和父层 HV 视图组合。
+    bool VisitThreeSidedEnclosureLayouts(Pattern* enclosure, IDCtype axis, bool inverse,
+        const std::string& sourcePath, const EnclosureViewVisitor& visitor);
+    // 交叠的上下视图仅用于模糊布局；严格矩阵模式保留原始 ⿻ 关系。
+    bool VisitOverlayLayouts(Pattern* overlay, const std::string& sourcePath,
+        const EnclosureViewVisitor& visitor, IDS* wrapperIdentity = nullptr);
+    bool MatchOverlayLayout(Pattern* candidate, Pattern* query,
+        std::vector<IDSMatchPath>* paths = nullptr, const std::string& candidatePath = "root",
+        const std::string& queryPath = "root");
+    bool MatchOverlayQueryRange(const std::vector<IDS*>& candidates, const std::vector<IDS*>& query,
+        IDCtype arrangement, size_t candidateIndex, size_t queryIndex, const std::vector<HVOriginRange>* origins);
+    bool VisitVerticalEnclosureLayouts(Pattern* enclosure, bool inverse,
+        const std::string& sourcePath, const EnclosureViewVisitor& visitor);
+    bool MatchVerticalEnclosureLayout(Pattern* candidate, Pattern* query,
+        std::vector<IDSMatchPath>* paths = nullptr, const std::string& candidatePath = "root",
+        const std::string& queryPath = "root");
+    bool MatchVerticalEnclosurePromotion(Pattern* candidate, Pattern* query,
+        std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath);
+    bool VisitCornerEnclosureLayouts(Pattern* enclosure, IDCtype axis, bool inverse,
+        const std::string& sourcePath, const EnclosureViewVisitor& visitor);
+    bool MatchCornerEnclosureLayout(Pattern* candidate, Pattern* query,
+        std::vector<IDSMatchPath>* paths = nullptr, const std::string& candidatePath = "root",
+        const std::string& queryPath = "root");
+    bool VisitFullEnclosureLayouts(Pattern* enclosure, IDCtype axis, bool inverse,
+        const std::string& sourcePath, const EnclosureViewVisitor& visitor);
+    void TraceEnclosureView(Pattern* actual, Pattern* wanted, const std::vector<EnclosurePathMapping>& mapping,
+        bool candidateView, const std::string& candidatePath, const std::string& queryPath,
+        std::vector<IDSMatchPath>& paths);
+    bool MatchHVEnclosureViews(Pattern* candidate, Pattern* query,
+        std::vector<IDSMatchPath>* paths = nullptr, const std::string& candidatePath = "root",
+        const std::string& queryPath = "root");
+    bool MatchFullEnclosureLayout(Pattern* candidate, Pattern* query,
+        std::vector<IDSMatchPath>* paths = nullptr, const std::string& candidatePath = "root",
+        const std::string& queryPath = "root");
+    bool MatchThreeSidedEnclosureLayout(Pattern* candidate, Pattern* query,
+        std::vector<IDSMatchPath>* paths = nullptr, const std::string& candidatePath = "root",
+        const std::string& queryPath = "root");
     bool ContainsQueryOnlyOperator(IDS* ids);
     IDSOwnerList              BuildReplaceQueries(Pattern* replaceQuery);
     IDSOwnerList              BuildSubtractQueries(Pattern* subtractQuery);
@@ -521,6 +812,8 @@ private:
     IDSOwner                   PreprocessReplaceSubtractQuery(IDS* ids, size_t maximum);
     IDSOwnerList              ExpandIWDSQuery(IDS* ids, size_t maximum = 64);
     IDSOwnerList              BuildEquivalentQueryOwners(IDS* ids, size_t maximum = 64);
+    std::vector<Ideograph> MatchSingleExpression(
+        IDS* ids, const IDSqueryOptions& options, std::function<void(int)> progressCallback);
     IDSOwnerList              BuildComponentVariants(Ideograph component);
     IDSOwner ReplaceComponent(IDS* ids, const Ideograph& sourceComponent, const IDSOwnerList& componentVariants,
         IDS* replacement, bool& replaced);
@@ -538,7 +831,8 @@ private:
         const std::vector<std::string>* usedPaths = nullptr);
     bool   BuildMatchDetailForGlyph(
         Ideograph glyph, IDS* query, const IDSqueryOptions& options,
-        const std::unordered_map<std::string, size_t>& equivalentIndexes, IDSMatchDetail& detail);
+        const IDSOwnerList& alternatives, const std::unordered_map<std::string, size_t>& equivalentIndexes,
+        IDSMatchDetail& detail);
     void   BuildHVMatchPaths(IDS* query, IDS* matched, const std::string& queryPath, const std::string& matchedPath,
         std::vector<IDSMatchPath>& paths);
     void   RecordQueryPreprocessRule(const std::string& expression, IDSPreprocessRule rule);
@@ -587,6 +881,17 @@ public:
     const std::string&     GetLastError() const { return _lastError; }
     // 根据原始 IDS 重新生成 HV 查询候选；调用者可随后保存数据库。
     bool RebuildQueryCache();
+    /// 从当前原始定义重建并保存本 IDS 库的派生缓存；不重新读取源文件或 IWDS XML。
+    bool RebuildAllCaches(const IDSqueryOptions& options = IDSqueryOptions(), IDSImportStageCallback progress = {});
+    // [C++ 扩展 API：内存视图预构建] 不修改 SQLite；配置或数据库变更后失效。
+    void PrepareComponentViewCache(const IDSqueryOptions& options = IDSqueryOptions(),
+        std::function<void(int)> progress = {});
+    /// 在查询之外加载或构建候选视图并持久化到本库 SQLite；只读库写失败时仍保留可用内存缓存。
+    bool PreparePersistentComponentViewCache(const IDSqueryOptions& options = IDSqueryOptions(),
+        std::function<void(int)> progress = {});
+    /// 按等效查询计划判断是否需要候选视图；普通查询不因此加载整个磁盘缓存。
+    bool PreparePersistentComponentViewCache(IDS* query, const IDSqueryOptions& options = IDSqueryOptions(),
+        std::function<void(int)> progress = {});
 
     // [C++ 扩展 API：外部数据导入]
     // 从 IWDS XML 提取 SourceCodeSeparation 关系并保存到 db/unifiable.sqlite。
@@ -603,15 +908,19 @@ public:
 
     // [稳定 API：IDS/笔画工具]
     Stroke StrokeSimplify(Stroke stroke);
+    /// 按精确定义合并子树和连续 HV 区间；包含另类定义，不采用查询近似规则。
+    IDSNormalizeResult NormalizeIDS(IDS* ids, const IDSNormalizeOptions& options = {});
     // HV 展开并非总是唯一：返回全部去重后的候选；maximum 防止组合展开失控。
     IDSOwnerList             HVExtractOwned(IDS* ids, bool firstLayer = true, bool preserveAmbiguousGlyphs = false,
         size_t maximum = 64, bool* truncated = nullptr);
     // [稳定 API：查询与结果]
+    /// 展开查询等效式后合并结果，并在合并后执行地区筛选。
     std::vector<Ideograph>   MatchQuery(IDS* ids, const IDSqueryOptions& options = IDSqueryOptions());
     std::vector<IDSMatchDetail> MatchDetailed(
         IDS* ids, const IDSqueryOptions& options = IDSqueryOptions());
     std::vector<std::string> GetEquivalentQueries(IDS* ids);
     // [兼容 API：旧版 Match/Search 调用]
+    // Match 直接匹配单个表达式（仍处理替换和减法），不执行 MatchQuery 的等效式展开。
     std::vector<Ideograph>   Match(IDS* ids, std::function<void(int)> progressCallback = nullptr);
     std::vector<Ideograph>   Match(
         IDS* ids, const IDSqueryOptions& options, std::function<void(int)> progressCallback = nullptr);

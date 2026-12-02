@@ -2,6 +2,7 @@
 #include "ids4c/idsdb.h"
 
 #include "idsdb_internal.h"
+#include "idsdb_query_internal.h"
 
 #include <algorithm>
 #include <cctype>
@@ -13,6 +14,7 @@
 #include <utility>
 
 static bool IsCodepointInUnicodeBlock(uint32_t codepoint, IDSunicodeBlock block);
+static std::vector<std::string> MatchPathResources(const std::string& path);
 
 namespace {
 bool HasHVOriginRange(IDS* ids) {
@@ -63,6 +65,7 @@ const char* IDSImportStageName(IDSimportStage stage) {
     case IDSimportStage::ComponentIndex: return "Building component index";
     case IDSimportStage::StrokeCache: return "Calculating stroke counts";
     case IDSimportStage::Saving: return "Saving SQLite database";
+    case IDSimportStage::StructureViews: return "Preparing persistent structure views";
     case IDSimportStage::Complete: return "Import complete";
     }
     return "Importing";
@@ -176,18 +179,6 @@ static std::vector<std::vector<std::string>> LocaleSuffixFallbackGroups(
 static void AppendBorrowedIDS(std::vector<IDS*>& out, const IDSOwnerList& ids) {
     for(const auto& i: ids)
         out.push_back(i.get());
-}
-
-static bool AppendUniqueOwned(IDSOwnerList& out, IDSOwner ids, size_t maximum, bool& truncated) {
-    if(ids == nullptr) return false;
-    for(const auto& existing: out)
-        if(IDSequal(existing.get(), ids.get())) return false;
-    if(out.size() >= maximum) {
-        truncated = true;
-        return false;
-    }
-    out.push_back(std::move(ids));
-    return true;
 }
 
 static void AppendClonedOwners(IDSOwnerList& out, const IDSOwnerList& source) {
@@ -408,10 +399,6 @@ void IDSdatabase::CollectQueryPreprocessRulesTree(IDS* source, std::vector<IDSPr
     }
 }
 
-static bool IsWildcard(IDS* ids) {
-    return IsSearchParam(ids) && AsSearchParam(ids)->GetParam() == SPARAM_QUESTIONMARK;
-}
-
 static bool IsStrictIDSExpression(IDS* ids) {
     if(ids == nullptr) return false;
     if(IsIdeograph(ids) || IsStroke(ids)) return true;
@@ -419,10 +406,6 @@ static bool IsStrictIDSExpression(IDS* ids) {
     for(const auto& child: AsPattern(ids)->GetpIDSRef())
         if(!IsStrictIDSExpression(child.get())) return false;
     return true;
-}
-
-static bool IsCJKSingleStroke(uint32_t codepoint) {
-    return codepoint >= 0x31C0 && codepoint <= 0x31E5;
 }
 
 static bool IsCJKRadicalSymbol(uint32_t codepoint) {
@@ -463,65 +446,6 @@ static bool IsStrokeCountQuery(IDS* ids) {
     return IsSearchParam(ids) && AsSearchParam(ids)->GetParam() == SPARAM_STROKE_COUNT;
 }
 
-static bool IsResidueCountQuery(IDS* ids) {
-    return IsSearchParam(ids) && AsSearchParam(ids)->GetParam() == SPARAM_RESIDUE_STROKE_COUNT;
-}
-
-// A fixed IDS term has no bindings whose result can depend on another search term.
-static bool IsSearchTermMemoSafe(IDS* ids) {
-    if(ids == nullptr) return false;
-    if(IsVariable(ids) || IsSearchExpression(ids) || IsSearchParam(ids)) return false;
-    if(!IsPattern(ids)) return true;
-    for(IDS* child: AsPattern(ids)->GetpIDS())
-        if(!IsSearchTermMemoSafe(child)) return false;
-    return true;
-}
-
-// 多项 <search> 可以先做“各项是否存在”的必要条件检查。简单 <any>
-// 没有变量、排除项或嵌套 search 时，递归结果可以安全复用；最终仍需
-// IDSsearch 检查各条件是否占用了合法的不同节点。
-static bool IsIndependentSearchTermMemoSafe(IDS* ids) {
-    if(ids == nullptr) return false;
-    if(!IsSearchExpression(ids)) return IsIdeograph(ids);
-
-    SearchExpression* expression = AsSearchExpression(ids);
-    if(expression->GetMode() != SEARCH_EXPRESSION_ANY || !expression->GetExceptTerms().empty() ||
-        expression->GetTerms().empty())
-        return false;
-    for(const auto& term: expression->GetTerms())
-        if(IsSearchExpression(term.get()) || !IsIdeograph(term.get()))
-            return false;
-    return true;
-}
-
-static bool IsHorizontalArrangeIDC(IDCtype idc) {
-    return idc == IDC_HORIZONAL_ARRANGE;
-}
-
-static bool IsVerticalArrangeIDC(IDCtype idc) {
-    return idc == IDC_VERTICAL_ARRANGE;
-}
-
-static bool IsArrangeIDC(IDCtype idc) {
-    return IsHorizontalArrangeIDC(idc) || IsVerticalArrangeIDC(idc);
-}
-
-static bool IsReplaceIDC(IDCtype idc) {
-    return idc == IDC_REPLACE;
-}
-
-static bool IsSubtractIDC(IDCtype idc) {
-    return idc == IDC_SUBTRACT;
-}
-
-static bool IsReplaceQuery(IDS* ids) {
-    return IsPattern(ids) && IsReplaceIDC(AsPattern(ids)->GetIDC());
-}
-
-static bool IsSubtractQuery(IDS* ids) {
-    return IsPattern(ids) && IsSubtractIDC(AsPattern(ids)->GetIDC());
-}
-
 static bool ContainsReplaceSubtractOperator(IDS* ids) {
     if(ids == nullptr) return false;
     if(IsReplaceQuery(ids) || IsSubtractQuery(ids)) return true;
@@ -539,47 +463,8 @@ static bool ContainsReplaceSubtractOperator(IDS* ids) {
     return false;
 }
 
-static std::vector<IDS*> BorrowIDSList(const IDSOwnerList& ids) {
-    std::vector<IDS*> out;
-    out.reserve(ids.size());
-    for(const auto& i: ids)
-        out.push_back(i.get());
-    return out;
-}
-
-static IDS* PatternChild(const Pattern* pattern, size_t index) {
-    return pattern->GetpIDSRef()[index].get();
-}
-
-static size_t PatternChildCount(const Pattern* pattern) {
-    return pattern->GetpIDSRef().size();
-}
-
 static std::vector<IDS*> BorrowPatternIDS(const Pattern* pattern) {
     return BorrowIDSList(pattern->GetpIDSRef());
-}
-
-static size_t FindArrangementFragmentLength(
-    const IDSOwnerList& children, size_t start, IDCtype arrangement, const IDSOwnerList& componentVariants) {
-    size_t matchedLength = 0;
-    for(const auto& variant: componentVariants) {
-        if(!IsPattern(variant.get())) continue;
-
-        Pattern* componentPattern = AsPattern(variant.get());
-        if(componentPattern->GetIDC() != arrangement) continue;
-
-        const IDSOwnerList& componentChildren = componentPattern->GetpIDSRef();
-        if(componentChildren.empty() || componentChildren.size() > children.size() - start) continue;
-
-        bool matches = true;
-        for(size_t i = 0; i < componentChildren.size(); i++)
-            if(!IDSequal(children[start + i].get(), componentChildren[i].get())) {
-                matches = false;
-                break;
-            }
-        if(matches && componentChildren.size() > matchedLength) matchedLength = componentChildren.size();
-    }
-    return matchedLength;
 }
 
 static std::vector<IDS*> ReleaseIDSList(IDSOwnerList ids) {
@@ -598,260 +483,8 @@ static bool EraseMarkedTerms(std::vector<IDS*>& terms, std::vector<size_t>& indi
     return true;
 }
 
-void IDSdatabase::MakeStrokeRevDB() {
-    _strokeRevDB.clear();
-    for(auto i: _strokeDB) {
-        std::string combinedStr, combinedStr2;
-        for(auto j: i.second)
-            combinedStr += j, combinedStr2 = "-" + j + combinedStr2;
-        if(_strokeRevDB.find(combinedStr) == _strokeRevDB.end()) {
-            _strokeRevDB.insert({combinedStr, i.first});
-            _strokeRevDB.insert({combinedStr2, "-" + i.first});
-        } else if(_strokeRevDB[combinedStr] > i.first)
-            _strokeRevDB[combinedStr] = i.first, _strokeRevDB[combinedStr2] = "-" + i.first;
-    }
-}
-static bool IsCurveStrokeFragment(const std::string& stroke) {
-    return stroke == u8"\u25DC" || stroke == u8"\u25DD" || stroke == u8"\u25DE" || stroke == u8"\u25DF";
-}
-
-static bool IsAsciiLetter(char character) {
-    return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z');
-}
-
-static bool IsPureLetterStroke(Stroke* stroke) {
-    const std::vector<Stroke_Data> strokes = stroke->GetStroke();
-    if(strokes.empty() || !stroke->GetBreakPos().empty() || !stroke->GetCrossData().empty() || stroke->isEnclosed())
-        return false;
-
-    for(const Stroke_Data& item: strokes) {
-        if(item.neg || item.stroke.empty()) return false;
-        for(const char character: item.stroke)
-            if(!IsAsciiLetter(character)) return false;
-    }
-    return true;
-}
-
-static StrokeCountSet AddStrokeCountSets(const StrokeCountSet& left, const StrokeCountSet& right) {
-    StrokeCountSet out;
-    for(const uint32_t leftCount: left)
-        for(const uint32_t rightCount: right)
-            if(leftCount <= std::numeric_limits<uint32_t>::max() - rightCount) out.insert(leftCount + rightCount);
-    return out;
-}
-
-void IDSdatabase::MakeStrokeCountCache() {
-    for(const auto& entry: _rawIDSDB) {
-        if(_strokeCountCache.find(entry.first) != _strokeCountCache.end()) continue;
-        std::unordered_set<Ideograph, Ideograph_Hash> recursionStack;
-        IDSOwner                                      root(new Ideograph(entry.first));
-        CalculateStrokeCounts(root.get(), recursionStack);
-    }
-}
-
-StrokeCountSet IDSdatabase::CalculateStrokeCounts(
-    IDS* ids, std::unordered_set<Ideograph, Ideograph_Hash>& recursionStack) {
-    if(ids == nullptr) return StrokeCountSet();
-
-    if(IsStroke(ids)) {
-        Stroke*                        stroke  = AsStroke(ids);
-        const std::vector<Stroke_Data> strokes = stroke->GetStroke();
-        if(IsPureLetterStroke(stroke)) return StrokeCountSet({1});
-
-        const std::vector<size_t> breaks           = stroke->GetBreakPos();
-        uint32_t                  count            = 0;
-        bool                      previousWasCurve = false;
-        for(size_t index = 0; index < strokes.size(); index++) {
-            bool breakBeforeCurrent = false;
-            for(const size_t breakPosition: breaks)
-                if(breakPosition + 1 == index) {
-                    breakBeforeCurrent = true;
-                    break;
-                }
-
-            const bool isCurve = IsCurveStrokeFragment(strokes[index].stroke);
-
-            const bool connectedByCurve = index != 0 && !breakBeforeCurrent && (previousWasCurve || isCurve);
-            if(!connectedByCurve) {
-                if(count == std::numeric_limits<uint32_t>::max()) return StrokeCountSet();
-                count++;
-            }
-            previousWasCurve = isCurve;
-        }
-        return StrokeCountSet({count});
-    }
-
-    if(IsPattern(ids)) {
-        StrokeCountSet totals({0});
-        for(const auto& child: AsPattern(ids)->GetpIDSRef()) {
-            const StrokeCountSet childCounts = CalculateStrokeCounts(child.get(), recursionStack);
-            if(childCounts.empty()) return StrokeCountSet();
-            totals = AddStrokeCountSets(totals, childCounts);
-            if(totals.empty()) return StrokeCountSet();
-        }
-        return totals;
-    }
-
-    if(!IsIdeograph(ids)) return StrokeCountSet();
-    const Ideograph ideograph = *AsIdeograph(ids);
-    const auto      cached    = _strokeCountCache.find(ideograph);
-    if(cached != _strokeCountCache.end()) return cached->second;
-    if(recursionStack.find(ideograph) != recursionStack.end()) return StrokeCountSet();
-
-    const auto entries = _rawIDSDB.find(ideograph);
-    if(entries == _rawIDSDB.end()) return StrokeCountSet();
-
-    recursionStack.insert(ideograph);
-    StrokeCountSet counts;
-    for(const auto& entry: entries->second) {
-        const StrokeCountSet entryCounts = CalculateStrokeCounts(entry.get(), recursionStack);
-        counts.insert(entryCounts.begin(), entryCounts.end());
-    }
-    recursionStack.erase(ideograph);
-
-    if(!counts.empty()) {
-        _strokeCountCache[ideograph] = counts;
-        _pendingStrokeCountCache.insert(ideograph);
-    }
-    return counts;
-}
-
-StrokeCountSet IDSdatabase::GetStrokeCounts(IDS* ids) {
-    std::unordered_set<Ideograph, Ideograph_Hash> recursionStack;
-    return CalculateStrokeCounts(ids, recursionStack);
-}
-
-IDSdatabase::StrokeCountRange IDSdatabase::GetStrokeRange(IDS* ids) {
-    StrokeCountRange unknown;
-    if(ids == nullptr) return unknown;
-
-    const std::string cacheKey = ids->toString();
-    const auto        cached   = _strokeRangeCache.find(cacheKey);
-    if(cached != _strokeRangeCache.end()) return cached->second;
-
-    const uint32_t maximumValue = std::numeric_limits<uint32_t>::max();
-    auto           fromCounts   = [](const StrokeCountSet& counts) {
-        StrokeCountRange range;
-        if(counts.empty()) return range;
-
-        range.minimum = *std::min_element(counts.begin(), counts.end());
-        range.maximum = *std::max_element(counts.begin(), counts.end());
-        range.bounded = true;
-        return range;
-    };
-    auto addRanges = [maximumValue](StrokeCountRange& total, const StrokeCountRange& child) {
-        if(total.minimum > maximumValue - child.minimum)
-            total.minimum = maximumValue;
-        else
-            total.minimum += child.minimum;
-
-        if(!total.bounded || !child.bounded || total.maximum > maximumValue - child.maximum) {
-            total.maximum = maximumValue;
-            total.bounded = false;
-        } else {
-            total.maximum += child.maximum;
-        }
-    };
-
-    StrokeCountRange range;
-    if(IsWildcard(ids) || IsVariable(ids)) {
-        // 通配符和变量的实际部件未知：最少可以贡献 0 画，不能假定上界。
-    } else if(IsStroke(ids) || IsIdeograph(ids)) {
-        range = fromCounts(GetStrokeCounts(ids));
-    } else if(IsSearchParam(ids)) {
-        SearchParam* param = AsSearchParam(ids);
-        if(param->GetParam() == SPARAM_STROKE_COUNT) {
-            range.minimum = param->GetStrokeMinimum();
-            range.maximum = param->GetStrokeMaximum();
-            range.bounded = true;
-        }
-    } else if(IsSearchExpression(ids)) {
-        SearchExpression* search = AsSearchExpression(ids);
-        if(search->GetMode() == SEARCH_EXPRESSION_ANY) {
-            bool haveAlternative = false;
-            for(const auto& term: search->GetTerms()) {
-                const StrokeCountRange child = GetStrokeRange(term.get());
-                if(!haveAlternative) {
-                    range           = child;
-                    haveAlternative = true;
-                    continue;
-                }
-
-                range.minimum = std::min(range.minimum, child.minimum);
-                if(!range.bounded || !child.bounded)
-                    range.bounded = false, range.maximum = maximumValue;
-                else
-                    range.maximum = std::max(range.maximum, child.maximum);
-            }
-            // <any> 可以在更大的候选树中命中一个部件，不能使用上界剪枝。
-            if(haveAlternative) range.bounded = false, range.maximum = maximumValue;
-        } else if(search->GetMode() == SEARCH_EXPRESSION_ALL) {
-            range.minimum   = 0;
-            range.maximum   = 0;
-            range.bounded   = true;
-            bool hasResidue = false;
-            for(const auto& term: search->GetTerms()) {
-                StrokeCountRange child;
-                if(IsResidueCountQuery(term.get())) {
-                    if(hasResidue) {
-                        range.bounded = false;
-                        range.maximum = maximumValue;
-                        continue;
-                    }
-                    SearchParam* residue = AsSearchParam(term.get());
-                    child.minimum        = residue->GetStrokeMinimum();
-                    child.maximum        = residue->GetStrokeMaximum();
-                    child.bounded        = true;
-                    hasResidue           = true;
-                } else {
-                    child = GetStrokeRange(term.get());
-                }
-                addRanges(range, child);
-            }
-
-            // 没有 residue 时，search 只约束部件，候选字形仍可有额外笔画。
-            if(!hasResidue) {
-                range.bounded = false;
-                range.maximum = maximumValue;
-            }
-        }
-    } else if(IsPattern(ids)) {
-        range.minimum = 0;
-        range.maximum = 0;
-        range.bounded = true;
-        for(const auto& child: AsPattern(ids)->GetpIDSRef())
-            addRanges(range, GetStrokeRange(child.get()));
-    }
-
-    _strokeRangeCache.insert({cacheKey, range});
-    return range;
-}
-
-bool IDSdatabase::HasDisjointStrokeRange(IDS* candidate, IDS* query) {
-    if(candidate == nullptr || query == nullptr) return false;
-
-    // 字形节点还可能通过后缀互认、同 IDS 或 CJK 符号回退命中，
-    // 这些等价关系不要求两个字形的笔画缓存相同。
-    if(IsIdeograph(candidate) && IsIdeograph(query)) return false;
-
-    const StrokeCountRange candidateRange = GetStrokeRange(candidate);
-    const StrokeCountRange queryRange     = GetStrokeRange(query);
-
-    if(candidateRange.bounded && queryRange.minimum > candidateRange.maximum) return true;
-    if(queryRange.bounded && candidateRange.minimum > queryRange.maximum) return true;
-    return false;
-}
-bool IDSdatabase::MatchStrokeCount(IDS* ids, SearchParam* query) {
-    if(query == nullptr ||
-        (query->GetParam() != SPARAM_STROKE_COUNT && query->GetParam() != SPARAM_RESIDUE_STROKE_COUNT))
-        return false;
-    const StrokeCountSet counts = GetStrokeCounts(ids);
-    for(const uint32_t count: counts)
-        if(count >= query->GetStrokeMinimum() && count <= query->GetStrokeMaximum()) return true;
-    return false;
-}
-
 void IDSdatabase::BuildUnificationGroupIndexes() {
+    ClearComponentViewCache();
     for(auto& index: _unifiableIdeoGroupIndex)
         index.clear();
     for(size_t level = 0; level < _unifiableIdeoGroups.size(); level++) {
@@ -881,6 +514,7 @@ static bool IsIWDSVariableStructureTransformIDC(IDCtype idc) {
 }
 
 void IDSdatabase::BuildUnificationIDSGroupIndexes() {
+    ClearComponentViewCache();
     for(auto& index: _unifiableIDSGroupIndex)
         index.clear();
     for(auto& groups: _unifiableIDSParsedGroups)
@@ -972,8 +606,25 @@ bool IDSdatabase::MatchesCustomGlyphRange(const Ideograph& ideograph, const IDSC
 }
 
 void IDSdatabase::MakeCache() {
+    ClearDefinitionLookupCache();
+    ClearComponentViewCache();
     _cache_BasicIdeo.clear();
     _cache_IdeoSuffixLookup.clear();
+    _cache_EnclosureComponents.clear();
+    std::function<void(IDS*)> collectEnclosures = [&](IDS* node) {
+        if(!IsPattern(node)) return;
+        Pattern* pattern = AsPattern(node);
+        const IDCtype idc = pattern->GetIDC();
+        if((idc == IDC_SURROUND_UPPERLEFT || idc == IDC_SURROUND_UPPERRIGHT ||
+               idc == IDC_SURROUND_LOWERLEFT || idc == IDC_SURROUND_LOWERRIGHT ||
+               idc == IDC_SURROUND_ABOVE || idc == IDC_SURROUND_BELOW ||
+               idc == IDC_SURROUND_LEFT || idc == IDC_SURROUND_RIGHT) &&
+            PatternChildCount(pattern) == 2 && pattern->GetOptionalInt() == 0)
+            _cache_EnclosureComponents[idc].insert(PatternChild(pattern, 0)->toString());
+        for(const auto& child: pattern->GetpIDSRef()) collectEnclosures(child.get());
+    };
+    for(const auto& entry: _rawIDSDB)
+        for(const auto& ids: entry.second) collectEnclosures(ids.get());
     for(const auto& i: _idsDB) {
         // _cache_BasicIdeo
         bool allBasic = true;
@@ -995,6 +646,10 @@ void IDSdatabase::MakeCache() {
 }
 
 void IDSdatabase::ResetRuntimeCaches() {
+    ClearSearchStateCaches();
+    ClearSingleStrokeCaches();
+    ClearDefinitionLookupCache();
+    ClearComponentViewCache();
     _idsDB.clear();
     _privateGlyphs.clear();
     _sameIDSHashIndex.clear();
@@ -1005,6 +660,7 @@ void IDSdatabase::ResetRuntimeCaches() {
     _strokeCountCache.clear();
     _pendingStrokeCountCache.clear();
     _cache_BasicIdeo.clear();
+    _cache_EnclosureComponents.clear();
     _cache_IdeoSuffixLookup.clear();
     _strokeMaximumCache.clear();
     _strokeRangeCache.clear();
@@ -1577,6 +1233,32 @@ bool IDSdatabase::RebuildQueryCache() {
     return BuildQueryCacheFromRaw();
 }
 
+bool IDSdatabase::RebuildAllCaches(const IDSqueryOptions& options, IDSImportStageCallback progress) {
+    if(!CheckDatabaseWriteAllowed()) return false;
+    _lastError.clear();
+    ClearComponentViewCache();
+    _strokeCountCache.clear();
+    _pendingStrokeCountCache.clear();
+    _strokeRangeCache.clear();
+    _strokeMaximumCache.clear();
+    BuildSameIDSHashIndex();
+    if(!BuildQueryCacheFromRaw(progress)) return false;
+    if(progress) progress(IDSimportStage::StrokeCache);
+    MakeStrokeDB();
+    MakeStrokeRevDB();
+    MakeStrokeCountCache();
+    if(progress) progress(IDSimportStage::Saving);
+    if(!SaveSqliteDatabase("db/"+name+".sqlite")) return false;
+    ClearComponentViewCache();
+    if(progress) progress(IDSimportStage::StructureViews);
+    IDSqueryOptions prepare = options;
+    prepare.cacheComponentViews = true;
+    prepare.prepareStructureViews = true;
+    if(!PreparePersistentComponentViewCache(prepare)) return false;
+    if(progress) progress(IDSimportStage::Complete);
+    return true;
+}
+
 void IDSdatabase::CollectReferencedIdeographs(IDS* ids, IdeographSet& references) const {
     if(ids == nullptr) return;
     if(IsIdeograph(ids)) {
@@ -1669,6 +1351,7 @@ int IDSdatabase::ImportDB(std::string filename, IDSdbFormat dbformat, IDSImportS
 }
 
 int IDSdatabase::ImportDB(IDSImportReader reader, IDSdbFormat dbformat, IDSImportStageCallback progress) {
+    if(!CheckDatabaseWriteAllowed()) return -1;
     _rawIDSDB.clear();
     ResetRuntimeCaches();
     _lastImportReport = IDSimportReport();
@@ -1690,6 +1373,11 @@ int IDSdatabase::ImportDB(IDSImportReader reader, IDSdbFormat dbformat, IDSImpor
     MakeStrokeCountCache();
     if(progress) progress(IDSimportStage::Saving);
     if(!SaveSqliteDatabase("db/" + name + ".sqlite")) return -2;
+    if(progress) progress(IDSimportStage::StructureViews);
+    if(!PreparePersistentComponentViewCache()) {
+        _lastError = "IDS data was saved, but structure-view persistence failed: "+_lastError;
+        return -2;
+    }
     if(progress) progress(IDSimportStage::Complete);
     return 0;
 }
@@ -1712,6 +1400,7 @@ int IDSdatabase::ReimportPrivateDB(IDSImportReader reader, IDSdbFormat dbformat,
 
 int IDSdatabase::ImportPrivateDBImpl(
     IDSImportReader reader, IDSdbFormat dbformat, bool replaceExisting, const IDSImportStageCallback& progress) {
+    if(!CheckDatabaseWriteAllowed()) return -1;
     (void)dbformat; // 自定义读取器已经负责其格式解析，参数保留用于接口一致性和后续扩展。
     if(_rawIDSDB.empty() || _idsDB.empty()) {
         _lastError = "Cannot import a private IDS library into an empty database.";
@@ -1778,24 +1467,45 @@ int IDSdatabase::ImportPrivateDBImpl(
     BuildSameIDSHashIndex();
     if(progress) progress(IDSimportStage::Saving);
     if(!SaveSqliteDatabase("db/" + name + ".sqlite")) return -2;
+    if(progress) progress(IDSimportStage::StructureViews);
+    if(!PreparePersistentComponentViewCache()) {
+        _lastError = "IDS data was saved, but structure-view persistence failed: "+_lastError;
+        return -2;
+    }
     if(progress) progress(IDSimportStage::Complete);
     return 0;
 }
-void IDSdatabase::MakeStrokeDB() {
-    _strokeDB.clear();
-    for(const auto& i: _rawIDSDB) {
-        std::vector<std::string> strokeVec;
-        const auto&              pIDSVec = i.second;
-        if(i.first.GetSuffix() == "" && pIDSVec.size() == 1 && IsStroke(pIDSVec[0].get()) &&
-            AsStroke(pIDSVec[0].get())->isBasicStroke()) {
-            for(auto j: AsStroke(pIDSVec[0].get())->GetStroke())
-                strokeVec.push_back((j.neg ? "-" : "") + j.stroke);
-            _strokeDB.insert({i.first.toString(), strokeVec});
-        }
+std::vector<IDS*> IDSdatabase::FindIDS(Ideograph ideo, bool ignoreSuffix, bool noFallback) const {
+    if(!_definitionLookupValid || _definitionLookupSymFallback != config.misc.symFallback ||
+        _definitionLookupSuffixR != config.misc.suffixRisAltForm ||
+        _definitionLookupRegion != config.fuzzyMatch.defaultRegion ||
+        _definitionLookupOrder != config.fuzzyMatch.localeSuffixFallbackOrder) {
+        ClearDefinitionLookupCache();
+        _definitionLookupSymFallback = config.misc.symFallback;
+        _definitionLookupSuffixR = config.misc.suffixRisAltForm;
+        _definitionLookupRegion = config.fuzzyMatch.defaultRegion;
+        _definitionLookupOrder = config.fuzzyMatch.localeSuffixFallbackOrder;
+        _definitionLookupGroups = LocaleSuffixFallbackGroups(_definitionLookupOrder);
+        _definitionLookupValid = true;
     }
+    const size_t slot = (ignoreSuffix ? 1U : 0U) | (noFallback ? 2U : 0U) |
+        (_ignoreOverlayStructureForMatch ? 4U : 0U);
+    const auto found = _definitionLookupCache[slot].find(ideo);
+    if(found != _definitionLookupCache[slot].end()) return found->second;
+    auto result = ResolveIDSUncached(ideo,ignoreSuffix,noFallback);
+    if(_definitionLookupCount < 65536 && _definitionLookupCache[slot].emplace(ideo,result).second)
+        ++_definitionLookupCount;
+    return result;
 }
 
-std::vector<IDS*> IDSdatabase::FindIDS(Ideograph ideo, bool ignoreSuffix, bool noFallback) const {
+void IDSdatabase::ClearDefinitionLookupCache() const {
+    for(auto& cache: _definitionLookupCache) cache.clear();
+    _definitionLookupCount = 0;
+    _definitionLookupValid = false;
+    _definitionLookupGroups.clear();
+}
+
+std::vector<IDS*> IDSdatabase::ResolveIDSUncached(Ideograph ideo, bool ignoreSuffix, bool noFallback) const {
     std::vector<IDS*> found;
     std::vector<IDS*> out;
     // Search IDS by codepoint of ideograph
@@ -1839,9 +1549,7 @@ std::vector<IDS*> IDSdatabase::FindIDS(Ideograph ideo, bool ignoreSuffix, bool n
 
             // 有序回退是显式配置才启用的；默认仍保持 lv0 精确后缀和旧回退逻辑。
             if(!config.fuzzyMatch.localeSuffixFallbackOrder.empty()) {
-                const auto fallbackGroups =
-                    LocaleSuffixFallbackGroups(config.fuzzyMatch.localeSuffixFallbackOrder);
-                for(const auto& group: fallbackGroups) {
+                for(const auto& group: _definitionLookupGroups) {
                     bool foundAtThisLevel = false;
                     for(const std::string& suffix: group)
                         foundAtThisLevel = appendSuffix(suffix) || foundAtThisLevel;
@@ -2085,6 +1793,7 @@ IDSOwnerList IDSdatabase::HVExtractAlternativesInternal(
     struct HVState {
         IDSOwnerList children;
         std::vector<HVOriginRange> originRanges;
+        std::vector<size_t> sourceOffsets;
         size_t       firstSegmentLength = 0;
     };
 
@@ -2210,6 +1919,11 @@ IDSOwnerList IDSdatabase::HVExtractAlternativesInternal(
                 AppendClonedOwners(combined.children, state.children);
                 const size_t segmentOffset = combined.children.size();
                 AppendClonedOwners(combined.children, segment.children);
+                if(splitType != IDC_UNKNOWN && !pattern->GetHVOriginRanges().empty()) {
+                    combined.sourceOffsets = state.sourceOffsets;
+                    if(combined.sourceOffsets.empty()) combined.sourceOffsets.push_back(0);
+                    combined.sourceOffsets.push_back(combined.children.size());
+                }
                 for(const HVOriginRange& origin: segment.originRanges) {
                     HVOriginRange rebased = origin;
                     rebased.first += segmentOffset;
@@ -2250,6 +1964,8 @@ IDSOwnerList IDSdatabase::HVExtractAlternativesInternal(
                     if(rawFound == _rawIDSDB.end()) continue;
                     for(const IDSOwner& raw: rawFound->second) {
                         if(!IsPattern(raw.get()) || raw->toString() != group.expression) continue;
+                        // 相同子序列不代表相同布局：不能把 ⿻丨一 的“十”标到 ⿱丨一 上。
+                        if(splitType == IDC_UNKNOWN || HVArrangementType(AsPattern(raw.get())) != splitType) continue;
                         const auto& originChildren = AsPattern(raw.get())->GetpIDSRef();
                         if(originChildren.empty() || originChildren.size() > children.size()) continue;
                         for(size_t first = 0; first + originChildren.size() <= children.size(); first++) {
@@ -2270,6 +1986,15 @@ IDSOwnerList IDSdatabase::HVExtractAlternativesInternal(
     for(const HVState& state: states) {
         std::vector<IDS*> children = BorrowIDSList(state.children);
         std::vector<HVOriginRange> originRanges = state.originRanges;
+        // 已有 HV 注解也必须随子节点展开重定位，不能在再次规范化时丢掉来源边界。
+        for(const auto& origin: pattern->GetHVOriginRanges()) {
+            if(origin.first >= origin.last || origin.last >= state.sourceOffsets.size()) continue;
+            HVOriginRange rebased{origin.glyph, state.sourceOffsets[origin.first], state.sourceOffsets[origin.last]};
+            const bool duplicate = std::any_of(originRanges.begin(), originRanges.end(), [&](const HVOriginRange& item) {
+                return item.glyph == rebased.glyph && item.first == rebased.first && item.last == rebased.last;
+            });
+            if(!duplicate) originRanges.push_back(std::move(rebased));
+        }
         if(firstLayer) annotateAmbiguousOrigins(state.children, originRanges);
         IDSOwner          alternative;
         if(splitType != IDC_UNKNOWN) {
@@ -2301,40 +2026,6 @@ uint32_t IDSdatabase::CJKsymFallback(uint32_t cp) const {
            (cp >= 0x2F800 && cp <= 0x2FAFF)))
         return 0;
     return CJKsymFallbackTable.find(cp) == CJKsymFallbackTable.end() ? 0 : CJKsymFallbackTable.at(cp);
-}
-
-bool IDSdatabase::IsSingleStrokeIdeograph(const Ideograph& ideograph) {
-    if(IsCJKSingleStroke(ideograph.GetIdeo())) return true;
-
-    auto hasOneStroke = [this](const Ideograph& value) {
-        const auto cached = _strokeCountCache.find(value);
-        if(cached != _strokeCountCache.end())
-            return cached->second.size() == 1 && cached->second.find(1) != cached->second.end();
-
-        if(_rawIDSDB.find(value) == _rawIDSDB.end()) return false;
-
-        Ideograph            copy   = value;
-        const StrokeCountSet counts = GetStrokeCounts(&copy);
-        return counts.size() == 1 && counts.find(1) != counts.end();
-    };
-
-    // 带后缀的字形通常没有独立 IDS，继承无后缀基字形的笔画数。
-    return hasOneStroke(ideograph) || (!ideograph.GetSuffix().empty() && hasOneStroke(ideograph.GetPured()));
-}
-bool IDSdatabase::MatchSingleStrokeToken(const Stroke_Data& token, const Ideograph& query) {
-    const std::string queryText = query.toString();
-    // 负号只属于笔画序列标记；匹配单笔画时使用无符号 token。
-    if(token.stroke == queryText) return true;
-    IDSOwner tokenIDS = ParseIDSOwned(token.stroke);
-    return tokenIDS != nullptr && IsIdeograph(tokenIDS.get()) &&
-        IdeoEqual(*AsIdeograph(tokenIDS.get()), query, true);
-}
-
-bool IDSdatabase::MatchSingleStrokeSearchTerm(Stroke* stroke, const Ideograph& query) {
-    if(stroke == nullptr) return false;
-    for(const Stroke_Data& token: stroke->GetStroke())
-        if(MatchSingleStrokeToken(token, query)) return true;
-    return false;
 }
 
 bool IDSdatabase::MatchIWDSUnificationPattern(IDS* candidate, IDS* pattern, bool querySide) {
@@ -2750,6 +2441,11 @@ static int ReassociatedEnclosureEdge(IDCtype surround, IDCtype arrange) {
     return 0;
 }
 
+static bool IsCornerEnclosure(IDCtype idc) {
+    return idc == IDC_SURROUND_UPPERLEFT || idc == IDC_SURROUND_UPPERRIGHT ||
+        idc == IDC_SURROUND_LOWERLEFT || idc == IDC_SURROUND_LOWERRIGHT;
+}
+
 bool IDSdatabase::IDSarrayMatch(const std::vector<IDS*>& s, const std::vector<IDS*>& p, IDCtype arrangement,
     size_t sIdx, size_t pIdx, const std::vector<HVOriginRange>* sourceOrigins) {
     VariableBindingScope bindings(_variableBindings);
@@ -2806,18 +2502,82 @@ bool IDSdatabase::IDSarrayMatch(const std::vector<IDS*>& s, const std::vector<ID
         _variableBindings = bindings.GetSaved();
     }
 
-    if(!IDSmatch(s[sIdx], currentPatternIDS)) return false;
-    return bindings.Finish(IDSarrayMatch(s, p, arrangement, sIdx + 1, pIdx + 1, sourceOrigins));
+    if(IDSmatch(s[sIdx], currentPatternIDS) &&
+        IDSarrayMatch(s, p, arrangement, sIdx + 1, pIdx + 1, sourceOrigins)) return bindings.Finish(true);
+    _variableBindings = bindings.GetSaved();
+    return bindings.Finish(MatchOverlayQueryRange(s,p,arrangement,sIdx,pIdx,sourceOrigins));
+}
+
+bool IDSdatabase::MatchOverlayQueryRange(const std::vector<IDS*>& candidates, const std::vector<IDS*>& query,
+    IDCtype arrangement, size_t candidateIndex, size_t queryIndex, const std::vector<HVOriginRange>* origins) {
+    if(arrangement != IDC_VERTICAL_ARRANGE || _constrainOverlapForMatch || _ignoreOverlayStructureForMatch)
+        return false;
+    IDS* term = query[queryIndex];
+    const auto definitions = IsIdeograph(term) ? FindIDS(*AsIdeograph(term))
+        : IsPattern(term) ? std::vector<IDS*>{term} : std::vector<IDS*>{};
+    const size_t remaining = query.size()-queryIndex-1;
+    if(candidates.size()-candidateIndex <= remaining+1) return false;
+    const size_t limit = candidates.size()-candidateIndex-remaining;
+    VariableBindingScope bindings(_variableBindings);
+    for(IDS* definition: definitions) {
+        if(!IsPattern(definition) || AsPattern(definition)->GetIDC() != IDC_OVERLAY) continue;
+        if(VisitOverlayLayouts(AsPattern(definition),"root",
+               [&](Pattern* view, const std::vector<EnclosurePathMapping>&) {
+                   for(size_t width = 2; width <= limit; ++width) {
+                       std::vector<HVOriginRange> ranges;
+                       bool crosses = false;
+                       if(origins != nullptr)
+                           for(auto origin: *origins) {
+                               if(origin.last <= candidateIndex || origin.first >= candidateIndex+width) continue;
+                               if(origin.first < candidateIndex || origin.last > candidateIndex+width) { crosses=true; break; }
+                               origin.first -= candidateIndex;
+                               origin.last -= candidateIndex;
+                               ranges.push_back(std::move(origin));
+                           }
+                       if(crosses) continue;
+                       Pattern grouped(arrangement,std::vector<IDS*>(candidates.begin()+candidateIndex,
+                           candidates.begin()+candidateIndex+width),SIZE_MAX,nullptr,{},0,std::move(ranges));
+                       _variableBindings = bindings.GetSaved();
+                       if(MatchNormalizedPatterns(&grouped,view) &&
+                           IDSarrayMatch(candidates,query,arrangement,candidateIndex+width,queryIndex+1,origins))
+                           return true;
+                   }
+                   return false;
+               })) return bindings.Finish(true);
+    }
+    return false;
 }
 bool IDSdatabase::IDSmatch(IDS* idsInDB, IDS* ids, bool surroundEqual) {
     if(idsInDB == nullptr || ids == nullptr) return false;
+    if(_activePreparedProfile) ++_activePreparedProfile->recursiveMatchCalls;
     VariableBindingScope bindings(_variableBindings);
     return bindings.Finish(MatchIDSUnscoped(idsInDB, ids, surroundEqual));
 }
 
 bool IDSdatabase::MatchIDSUnscoped(IDS* idsInDB, IDS* ids, bool surroundEqual) {
     if(idsInDB == nullptr || ids == nullptr) return false;
-    if(!IsSearchExpression(ids) && HasDisjointStrokeRange(idsInDB, ids)) return false;
+    std::optional<FixedGlyphKey> memoKey;
+    const size_t initialEpoch = ComponentViewEpoch();
+    if(IsIdeograph(idsInDB) && IsPattern(ids)) {
+        memoKey = FixedGlyphMatchKey(idsInDB,ids);
+        if(memoKey) {
+            const auto cached = _fixedGlyphMatches.find(*memoKey);
+            if(cached != _fixedGlyphMatches.end()) {
+                if(_activePreparedProfile) ++_activePreparedProfile->fixedGlyphMemoHits;
+                _structureLayoutBudget = cached->second.second;
+                return cached->second.first;
+            }
+            if(_activePreparedProfile) ++_activePreparedProfile->fixedGlyphMemoMisses;
+        }
+    }
+    const auto finish = [&](bool result) {
+        // 不缓存因循环或视图上限而中断的否定；肯定结果已有实际匹配见证。
+        if(memoKey && CanMemoizeFixedGlyphMatch() && _fixedGlyphMatches.size() < 131072 &&
+            (result || initialEpoch == ComponentViewEpoch()))
+            _fixedGlyphMatches.emplace(*memoKey,std::make_pair(result,_structureLayoutBudget));
+        return result;
+    };
+    if(!IsSearchExpression(ids) && HasDisjointStrokeRange(idsInDB, ids)) return finish(false);
 
     bool matched = false;
     if(IsVariable(ids))
@@ -2832,7 +2592,7 @@ bool IDSdatabase::MatchIDSUnscoped(IDS* idsInDB, IDS* ids, bool surroundEqual) {
         matched = MatchStroke(idsInDB, ids);
     else if(IsPattern(idsInDB))
         matched = MatchPattern(idsInDB, ids, surroundEqual);
-    return matched;
+    return finish(matched);
 }
 
 bool IDSdatabase::MatchVariable(IDS* idsInDB, IDSVariable* variable) {
@@ -2949,6 +2709,13 @@ bool IDSdatabase::MatchesSameIDS(IDS* idsInDB, Ideograph query, bool ignoreSuffi
 bool IDSdatabase::MatchSearchExpression(IDS* idsInDB, SearchExpression* search) {
     if(search == nullptr) return false;
     if(search->GetMode() == SEARCH_EXPRESSION_EXCEPT) return !MatchExceptTerms(idsInDB, search->GetTerms());
+    if(search->GetMode() == SEARCH_EXPRESSION_MATCH_ALL) {
+        // 与 search 的部件消费不同：每项约束同一个完整候选，不消耗另一项的节点。
+        if(search->GetTerms().empty()) return false;
+        for(const auto& term: search->GetTerms())
+            if(!IDSmatch(idsInDB,term.get())) return false;
+        return search->GetExceptTerms().empty() || !MatchExceptTerms(idsInDB,search->GetExceptTerms());
+    }
     const bool matched = search->GetMode() == SEARCH_EXPRESSION_ANY
         ? MatchAnyExpression(idsInDB, search)
         : MatchSearchTermsWithAny(idsInDB, search->GetTerms());
@@ -3092,8 +2859,10 @@ bool IDSdatabase::MatchSearchTermCached(IDS* idsInDB, IDS* term) {
     if(idsInDB == nullptr || term == nullptr) return false;
 
     std::string key = idsInDB->toString();
+    // 同一表达式作为原始子树和临时视图时，父层展开权限不同。
+    key.push_back(_matchingHVEnclosureView ? '\x1D' : '\x1E');
     key.push_back(static_cast<char>(0x1F));
-    key              += term->toString();
+    key += term->toString();
     const auto cached = _searchTermMemo.find(key);
     if(cached != _searchTermMemo.end()) return cached->second;
 
@@ -3154,16 +2923,16 @@ bool IDSdatabase::MatchSearchTermCached(IDS* idsInDB, IDS* term) {
                     !(config.fuzzyMatch.excludeNonEquivalentSameIDS && IsIdeograph(term) &&
                         IsNonEquivalentSameIDS(candidate, *AsIdeograph(term)))) {
                     std::vector<IDS*> definitions = FindIDS(candidate);
-                    // 与消费匹配保持一致：来源保护可能遮蔽原始部件，需补查该字形的原式。
-                    if(std::any_of(definitions.begin(), definitions.end(), HasHVOriginRange)) {
-                        const auto rawDefinitions = _rawIDSDB.find(candidate);
-                        if(rawDefinitions != _rawIDSDB.end())
-                            for(const auto& raw: rawDefinitions->second) {
-                                const bool duplicate = std::any_of(definitions.begin(), definitions.end(),
-                                    [&](IDS* cachedDefinition) { return IDSequal(cachedDefinition, raw.get()); });
-                                if(!duplicate) definitions.push_back(raw.get());
-                            }
-                    }
+                    // HV 缓存可能把命名部件继续展开为笔画，导致 search 看不到原始部件。
+                    // 同时检查同一字形的原 IDS；这不会跨定义拼接条件。
+                    const auto rawDefinitions = _rawIDSDB.find(candidate);
+                    if(rawDefinitions != _rawIDSDB.end())
+                        for(const auto& raw: rawDefinitions->second) {
+                            if(_ignoreOverlayStructureForMatch && ContainsOverlay(raw.get())) continue;
+                            const bool duplicate = std::any_of(definitions.begin(), definitions.end(),
+                                [&](IDS* cachedDefinition) { return IDSequal(cachedDefinition, raw.get()); });
+                            if(!duplicate) definitions.push_back(raw.get());
+                        }
                     for(IDS* expansion: definitions) {
                         if(MatchSearchTermCached(expansion, term)) {
                             matched = true;
@@ -3200,157 +2969,20 @@ bool IDSdatabase::MatchSearchTermCached(IDS* idsInDB, IDS* term) {
     return matched;
 }
 
-bool IDSdatabase::MatchSearchTerms(IDS* idsInDB, const IDSOwnerList& terms) {
-    if(idsInDB == nullptr || terms.empty()) return false;
-
-    const std::vector<IDSOwnerList> expandedTerms = ExpandQueryOnlyTerms(terms);
-    if(expandedTerms.empty()) return false;
-
-    for(const auto& expanded: expandedTerms) {
-        size_t residueIndex = expanded.size();
-        for(size_t index = 0; index < expanded.size(); index++)
-            if(IsResidueCountQuery(expanded[index].get())) {
-                if(residueIndex != expanded.size()) return false;
-                residueIndex = index;
-            }
-
-        if(residueIndex == expanded.size()) {
-            if(expanded.size() == 1 && (IsPattern(expanded.front().get()) || IsIdeograph(expanded.front().get())) &&
-                IsSearchTermMemoSafe(expanded.front().get()) && _variableBindings.empty()) {
-                if(MatchSearchTermCached(idsInDB, expanded.front().get())) return true;
-                continue;
-            }
-
-            // 单项 <any> 的固定分支可先排除不可能命中的候选；可能命中时仍由下方消费匹配确认。
-            if(expanded.size() == 1 && _variableBindings.empty() &&
-                IsSearchExpression(expanded.front().get())) {
-                SearchExpression* any = AsSearchExpression(expanded.front().get());
-                if(any->GetMode() == SEARCH_EXPRESSION_ANY && any->GetExceptTerms().empty() &&
-                    !any->GetTerms().empty()) {
-                    bool prefilterSafe = true;
-                    bool possibleMatch = false;
-                    for(const auto& choice: any->GetTerms()) {
-                        if(!IsSearchTermMemoSafe(choice.get())) {
-                            prefilterSafe = false;
-                            break;
-                        }
-                        if(MatchSearchTermCached(idsInDB, choice.get())) {
-                            possibleMatch = true;
-                            break;
-                        }
-                    }
-                    if(prefilterSafe && !possibleMatch) continue;
-                }
-            }
-
-            // 多项 search 的完整消费匹配很昂贵，尤其是 lv2 将一个条件
-            // 展开为 <any=...> 后会在每个节点尝试多个等价分支。先做
-            // 不改变语义的必要条件筛选，失败时无需克隆候选树并递归消费。
-            bool canPrefilter = expanded.size() > 1 && _variableBindings.empty();
-            if(canPrefilter) {
-                // 每个条件都在独立候选副本上检查；部分 IDS 分支会在匹配过程中
-                // 改写临时树，因此不能污染后面的正式匹配。
-                auto savedIterStack = std::move(_iterStack);
-                _iterStack.clear();
-                auto savedVariableBindings = std::move(_variableBindings);
-                _variableBindings.clear();
-                auto savedSearchTermMemo = std::move(_searchTermMemo);
-                _searchTermMemo.clear();
-                bool prefilterMatched = true;
-                std::vector<IDS*> prefilterTerms;
-                prefilterTerms.reserve(expanded.size());
-                for(const auto& term: expanded) {
-                    if(!IsIndependentSearchTermMemoSafe(term.get())) {
-                        canPrefilter = false;
-                        break;
-                    }
-                    prefilterTerms.push_back(term.get());
-                }
-                // 先检查直接字形，再检查含多个候选的 <any>；通常能更早
-                // 淘汰候选，避免对每个 <any> 分支重复递归。
-                std::stable_sort(prefilterTerms.begin(), prefilterTerms.end(), [](IDS* left, IDS* right) {
-                    const bool leftAny = IsSearchExpression(left);
-                    const bool rightAny = IsSearchExpression(right);
-                    return leftAny != rightAny ? !leftAny : false;
-                });
-                for(IDS* term: prefilterTerms) {
-                    if(!canPrefilter) break;
-                    IDSOwner prefilterCandidate = idsInDB->Clone();
-                    _iterStack.clear();
-                    std::vector<IDS*> oneTerm = {term};
-                    if(!IDSsearch(prefilterCandidate.get(), oneTerm) || !oneTerm.empty()) {
-                        prefilterMatched = false;
-                        break;
-                    }
-                }
-                _iterStack = std::move(savedIterStack);
-                _variableBindings = std::move(savedVariableBindings);
-                _searchTermMemo = std::move(savedSearchTermMemo);
-                if(canPrefilter && !prefilterMatched) continue;
-            }
-
-            std::vector<IDS*> pending;
-            pending.reserve(expanded.size());
-            for(const auto& term: expanded)
-                pending.push_back(term.get());
-
-            IDSOwner candidate = idsInDB->Clone();
-            if(IDSsearch(candidate.get(), pending) && pending.empty()) return true;
-            continue;
-        }
-
-        SearchParam*      residue = AsSearchParam(expanded[residueIndex].get());
-        std::vector<IDS*> beforeTerms;
-        std::vector<IDS*> afterTerms;
-        beforeTerms.reserve(residueIndex);
-        afterTerms.reserve(expanded.size() - residueIndex - 1);
-        for(size_t index = 0; index < expanded.size(); index++) {
-            if(index < residueIndex)
-                beforeTerms.push_back(expanded[index].get());
-            else if(index > residueIndex)
-                afterTerms.push_back(expanded[index].get());
-        }
-
-        // A full match of one glyph consumes the entire candidate, so residue is zero.
-        // Exact zero retains the same-glyph and identical-IDS search behavior.
-        // ideograph+suffix is also treated as a single glyph, so residue is zero.
-        bool wholeGlyphMatch = false;
-        if(beforeTerms.size() == 1 && afterTerms.empty()) {
-            IDS* beforeTerm = beforeTerms.front();
-            if(IsIdeograph(beforeTerm))
-                wholeGlyphMatch = MatchesSameIDS(idsInDB, *AsIdeograph(beforeTerm), true);
-            else if(IsSearchExpression(beforeTerm) &&
-                AsSearchExpression(beforeTerm)->GetMode() == SEARCH_EXPRESSION_ANY)
-                // <any=A,B> 作为一个部件搜索项直接传递时，仍需保留 residue=0
-                // 对“候选字形本身命中 A 或 B”的处理。
-                wholeGlyphMatch = IDSmatch(idsInDB, beforeTerm);
-        }
-        if(wholeGlyphMatch) {
-            if(residue->GetStrokeMinimum() == 0 && residue->GetStrokeMaximum() == 0) return true;
-            continue;
-        }
-
-        IDSOwner remainder = idsInDB->Clone();
-        if(!beforeTerms.empty()) {
-            std::vector<IDS*> pending = beforeTerms;
-            IDSOwner          reduced;
-            if(!IDSsearch(remainder.get(), pending, &reduced) || !pending.empty()) continue;
-            if(reduced != nullptr) remainder = std::move(reduced);
-        }
-        if(!afterTerms.empty()) {
-            std::vector<IDS*> pending = afterTerms;
-            IDSOwner          ignored;
-            IDSOwner          validation = idsInDB->Clone();
-            if(!IDSsearch(validation.get(), pending, &ignored) || !pending.empty()) continue;
-        }
-        if(MatchStrokeCount(remainder.get(), residue)) return true;
-    }
-    return false;
-}
 bool IDSdatabase::MatchIdeograph(IDS* idsInDB, IDS* ids) {
     if(IsWildcard(ids)) return true;
     if(IsIdeograph(ids)) {
         const Ideograph query = *AsIdeograph(ids);
+        const Ideograph actual = *AsIdeograph(idsInDB);
+        // 搜索笔形的精确互认不取代结构内部已有的同 base 后缀规则。
+        if(!_structuralPartMatch && IsSingleStrokeIdeograph(query)) {
+            const auto wanted=SingleStrokeSignatures(query),signatures=SingleStrokeSignatures(actual);
+            for(const auto& signature: signatures) if(wanted.count(signature)) return true;
+        }
+        if(_structuralPartMatch && actual.inUnicode() == query.inUnicode() &&
+            actual.GetVS() == query.GetVS() &&
+            (actual.inUnicode() ? actual.GetIdeo() == query.GetIdeo() : actual.GetAbstractName() == query.GetAbstractName()))
+            return true;
         if(IdeoEqual(*AsIdeograph(idsInDB), query, true)) return true;
         if(config.fuzzyMatch.excludeNonEquivalentSameIDS &&
             IsNonEquivalentSameIDS(*AsIdeograph(idsInDB), query))
@@ -3373,14 +3005,23 @@ bool IDSdatabase::MatchIdeograph(IDS* idsInDB, IDS* ids) {
     }
     if(!IsPattern(ids)) return false;
 
-    Ideograph candidateIdeo = *AsIdeograph(idsInDB);
+    const Ideograph candidateIdeo = *AsIdeograph(idsInDB);
     if(_iterStack.find(candidateIdeo) != _iterStack.end()) return false;
+    std::vector<IDS*> expandedIDS = FindIDS(candidateIdeo);
+    const auto rawDefinitions = _rawIDSDB.find(candidateIdeo);
+    if(_cache_BasicIdeo.count(candidateIdeo)) {
+        const auto trivial = [&](IDS* definition) {
+            return IsStroke(definition) || (IsIdeograph(definition) && *AsIdeograph(definition) == candidateIdeo);
+        };
+        // FindIDS 还可能补入 r 变体；不能只看本字的基本定义就提前否定。
+        if(std::all_of(expandedIDS.begin(),expandedIDS.end(),trivial) &&
+            (rawDefinitions == _rawIDSDB.end() || std::all_of(rawDefinitions->second.begin(),rawDefinitions->second.end(),
+                [&](const IDSOwner& definition) { return trivial(definition.get()); }))) return false;
+    }
 
     _iterStack.insert(candidateIdeo);
     bool              matched     = false;
-    std::vector<IDS*> expandedIDS = FindIDS(candidateIdeo);
     // HV 缓存会把部件继续展开；变量需要同时看到原始 IDS，才能把一个原始部件作为整体绑定。
-    const auto rawDefinitions = _rawIDSDB.find(candidateIdeo);
     if(rawDefinitions != _rawIDSDB.end()) {
         for(const auto& raw: rawDefinitions->second) {
             bool duplicate = false;
@@ -3403,6 +3044,39 @@ bool IDSdatabase::MatchIdeograph(IDS* idsInDB, IDS* ids) {
 bool IDSdatabase::MatchStroke(IDS* idsInDB, IDS* ids) {
     if(IsWildcard(ids)) return true;
     if(!IsStroke(ids)) return false;
+    if(HasStrokeSequenceWildcard(AsStroke(ids))) {
+        const auto query = AsStroke(ids)->GetStroke();
+        const auto candidate = AsStroke(idsInDB)->GetStroke();
+        // 状态按笔画单位而非 UTF-8 字节推进；% 可跨多个复合笔画。
+        std::vector<std::vector<bool>> dp(query.size()+1,std::vector<bool>(candidate.size()+1,false));
+        dp[0][0] = true;
+        for(size_t i = 0; i < query.size(); ++i) {
+            for(size_t j = 0; j <= candidate.size(); ++j) {
+                if(!dp[i][j]) continue;
+                const auto& token = query[i].stroke;
+                if(token == "%") {
+                    dp[i+1][j] = true;
+                    if(j < candidate.size()) dp[i][j+1] = true;
+                } else if(token == "*") {
+                    dp[i+1][j] = true;
+                    for(size_t end = j; end < candidate.size(); ++end) {
+                        const auto& value = candidate[end].stroke;
+                        const bool letter = IsCurveStrokeFragment(value) ||
+                            (!value.empty() && static_cast<unsigned char>(value[0]) < 0x80);
+                        if(!letter) {
+                            if(end == j) dp[i+1][end+1] = true;
+                            break;
+                        }
+                        dp[i+1][end+1] = true;
+                    }
+                } else if(j < candidate.size() && token == candidate[j].stroke) {
+                    dp[i+1][j+1] = true;
+                }
+            }
+        }
+        return dp[query.size()][candidate.size()] &&
+            (!AsStroke(ids)->isEnclosed() || AsStroke(idsInDB)->isEnclosed());
+    }
     return (*AsStroke(idsInDB)) == StrokeSimplify(*AsStroke(ids));
 }
 
@@ -3416,7 +3090,13 @@ bool IDSdatabase::MatchPattern(IDS* idsInDB, IDS* ids, bool surroundEqual) {
 
     const Ideograph query = *AsIdeograph(ids);
     if(HasMatchingHVOrigin(candidate, query)) return true;
-    if(HasForeignHVOrigin(candidate, query)) return false;
+    // 局部来源只约束其自身范围，不能阻止整个复合部件与具名字形的定义匹配。
+    // 覆盖整棵子树的唯一化来源仍必须禁止认作另一个汉字。
+    if(HasForeignHVOrigin(candidate, query)) {
+        const size_t count=candidate->GetpIDSRef().size();
+        for(const auto& origin: candidate->GetHVOriginRanges())
+            if(origin.first==0 && origin.last==count && origin.glyph!=query.toString()) return false;
+    }
 
     bool              queryHasUniqueSeparator = false;
     const auto        queryDefinitions        = _rawIDSUniqueSeparators.find(query);
@@ -3432,7 +3112,41 @@ bool IDSdatabase::MatchPattern(IDS* idsInDB, IDS* ids, bool surroundEqual) {
         return false;
     bool              matched       = false;
     std::vector<IDS*> expandedQuery = FindIDS(*AsIdeograph(ids));
+    // 同一扁平排列已有相互排斥的来源时，不能再通过该字的另一交叠
+    // 定义绕过唯一化限制。仅对完整同形区间判定，其他结构仍可匹配。
+    if(config.fuzzyMatch.excludeNonEquivalentSameIDS && IsArrangeIDC(candidate->GetIDC())) {
+        for(IDS* expanded: expandedQuery) {
+            if(!IsPattern(expanded)) continue;
+            const Pattern* wanted = AsPattern(expanded);
+            if(candidate->GetIDC() != wanted->GetIDC() ||
+                candidate->GetpIDSRef().size() != wanted->GetpIDSRef().size()) continue;
+            const auto candidateChildren = BorrowPatternIDS(candidate);
+            const auto wantedChildren = BorrowPatternIDS(const_cast<Pattern*>(wanted));
+            if(IDSsubarray(candidateChildren,wantedChildren) != 0) continue;
+            for(const auto& actualOrigin: candidate->GetHVOriginRanges())
+                for(const auto& queryOrigin: wanted->GetHVOriginRanges())
+                    if(actualOrigin.first == queryOrigin.first && actualOrigin.last == queryOrigin.last &&
+                        IsNonEquivalentSameIDS(Ideograph(actualOrigin.glyph), Ideograph(queryOrigin.glyph)))
+                        return false;
+        }
+    }
     for(auto expanded: expandedQuery) {
+        // 固定 HV 区间即使笔画排列相同，也不能绕过 {字} 的唯一化来源。
+        // 例如壬H的一+士和王的一+土会扁平化为相同节点。
+        bool conflictingOrigin = false;
+        if(config.fuzzyMatch.excludeNonEquivalentSameIDS && IsPattern(expanded)) {
+            const Pattern* wanted = AsPattern(expanded);
+            if(candidate->GetIDC() == wanted->GetIDC() &&
+                IsArrangeIDC(candidate->GetIDC()) &&
+                candidate->GetpIDSRef().size() == wanted->GetpIDSRef().size()) {
+                for(const auto& actualOrigin: candidate->GetHVOriginRanges())
+                    for(const auto& queryOrigin: wanted->GetHVOriginRanges())
+                        if(actualOrigin.first == queryOrigin.first && actualOrigin.last == queryOrigin.last &&
+                            IsNonEquivalentSameIDS(Ideograph(actualOrigin.glyph), Ideograph(queryOrigin.glyph)))
+                            conflictingOrigin = true;
+            }
+        }
+        if(conflictingOrigin) continue;
         matched = IDSmatch(idsInDB, expanded);
         if(matched) break;
     }
@@ -3494,6 +3208,7 @@ static bool MatchOverlapModifier(const Pattern* candidate, const Pattern* query)
 }
 
 bool IDSdatabase::MatchNormalizedPatterns(Pattern* pidsInDB, Pattern* pids) {
+    ScopedBoolean structuralParts(_structuralPartMatch,true);
     VariableBindingScope bindings(_variableBindings);
     if(pids->GetIDC() != pidsInDB->GetIDC()) return false;
     if(pids->GetIDC() != IDC_OVERLAY && pids->GetOptionalInt() != IDS_ANY_SURROUND_POSITION &&
@@ -3529,19 +3244,200 @@ bool IDSdatabase::MatchNormalizedPatterns(Pattern* pidsInDB, Pattern* pids) {
 
 bool IDSdatabase::MatchPatternPair(Pattern* pidsInDB, Pattern* pids, bool surroundEqual) {
     (void)surroundEqual;
+    if(!_activePreparedNodes.empty()) {
+        bool handled = false;
+        const bool prepared = MatchPreparedStructure(pidsInDB,pids,handled);
+        if(handled) return prepared;
+    }
     if(MatchEnclosingComponentExpansion(pidsInDB, pids)) return true;
 
     bool matched = MatchNormalizedPatterns(pidsInDB, pids);
+    if(!matched) matched = MatchOverlayLayout(pidsInDB, pids);
+    if(!matched) matched = MatchHVEnclosureViews(pidsInDB, pids);
     if(!matched) matched = MatchReassociatedEnclosure(pidsInDB, pids);
     if(!matched) matched = MatchInternalEnclosureReassociation(pidsInDB, pids);
-    if(!matched && !_strictEnclosureMatchForMatch)
-        matched = MatchApproximateEnclosureLayout(pidsInDB, pids);
+    if(!matched) matched = MatchThreeSidedEnclosureLayout(pidsInDB, pids);
+    if(!matched) matched = MatchFullEnclosureLayout(pidsInDB, pids);
     if(!matched) matched = IDSsurroundMatch(pidsInDB, pids);
+    if(!matched) matched = MatchStructureLayouts(pidsInDB, pids);
     return matched;
 }
 
-bool IDSdatabase::MatchReassociatedEnclosure(Pattern* candidate, Pattern* query) {
+bool IDSdatabase::RemapStructurePath(const std::string& path,
+    const std::vector<EnclosurePathMapping>& mapping, std::vector<std::string>& targets) const {
+    const auto append = [&](const std::string& target) {
+        if(std::find(targets.begin(),targets.end(),target) == targets.end()) targets.push_back(target);
+    };
+    if(path == "root") {
+        for(const auto& entry: mapping) for(const auto& target: entry.to) append(target);
+        return !targets.empty();
+    }
+    const auto resources = MatchPathResources(path);
+    if(resources.empty()) return false;
+    for(const auto& resource: resources) {
+        const EnclosurePathMapping* selected = nullptr;
+        std::string selectedPrefix;
+        for(const auto& entry: mapping) {
+            std::vector<std::string> prefixes{entry.from};
+            const size_t open = entry.from.rfind('[');
+            if(open != std::string::npos && entry.from.back() == ']') {
+                const auto index = entry.from.substr(open+1,entry.from.size()-open-2);
+                if(!index.empty() && index.find_first_not_of("0123456789") == std::string::npos)
+                    prefixes.push_back(entry.from.substr(0,entry.from.size()-1)+":"+
+                        std::to_string(std::stoul(index)+1)+"]");
+            }
+            for(const auto& prefix: prefixes)
+                if(resource == prefix || resource.compare(0,prefix.size()+1,prefix+"/") == 0 ||
+                    resource.compare(0,prefix.size()+1,prefix+".") == 0)
+                    if(prefix.size() > selectedPrefix.size()) { selected = &entry; selectedPrefix = prefix; }
+        }
+        if(!selected) return false;
+        for(const auto& target: selected->to) append(target+resource.substr(selectedPrefix.size()));
+    }
+    return true;
+}
+
+bool IDSdatabase::ComposeStructureMappings(std::vector<EnclosurePathMapping>& mapping,
+    const std::vector<EnclosurePathMapping>& source) const {
+    for(auto& entry: mapping) {
+        std::vector<std::string> targets;
+        for(const auto& target: entry.to)
+            if(!RemapStructurePath(target,source,targets)) return false;
+        entry.to = std::move(targets);
+    }
+    return true;
+}
+
+bool IDSdatabase::MatchStructureLayouts(Pattern* candidate, Pattern* query, std::vector<IDSMatchPath>* paths,
+    const std::string& candidatePath, const std::string& queryPath) {
+    if(_matchingHVEnclosureView) return false;
+    // 无变量的布尔结果可在同一次查询中复用；定义递归栈也属于匹配上下文。
+    // 路径跟踪仍重新生成视图，不能用一个布尔命中替代实际路径。
+    std::function<bool(IDS*)> memoSafe = [&](IDS* node) {
+        if(IsPattern(node)) {
+            for(const auto& child: AsPattern(node)->GetpIDSRef())
+                if(!memoSafe(child.get())) return false;
+            return true;
+        }
+        return IsIdeograph(node) || IsStroke(node) || IsWildcard(node);
+    };
+    const bool cacheable = paths == nullptr && _variableBindings.empty() && memoSafe(candidate) && memoSafe(query);
+    std::string memoKey;
+    if(cacheable) {
+        memoKey = "\x1Bstructure:";
+        const auto append = [&](const std::string& value) { memoKey += std::to_string(value.size())+":"+value; };
+        append(candidate->toString()); append(query->toString());
+        memoKey += _constrainOverlapForMatch ? '1' : '0';
+        memoKey += _strictEnclosureMatchForMatch ? '1' : '0';
+        memoKey += _ignoreOverlayStructureForMatch ? '1' : '0';
+        std::vector<std::string> stack;
+        for(const auto& glyph: _iterStack) stack.push_back(glyph.toString());
+        std::sort(stack.begin(),stack.end());
+        for(const auto& glyph: stack) append(glyph);
+        const auto cached = _searchTermMemo.find(memoKey);
+        if(cached != _searchTermMemo.end()) return cached->second;
+    }
+    VariableBindingScope bindings(_variableBindings);
+    const auto finish = [&](bool matched) {
+        if(cacheable && _searchTermMemo.size() < 131072) _searchTermMemo.emplace(memoKey,matched);
+        return bindings.Finish(matched);
+    };
+    const auto atomic = [&](IDS* node, IDCtype axis, bool inverse) {
+        if(IsStroke(node) || IsWildcard(node) || IsVariable(node)) return true;
+        if(!IsIdeograph(node)) return false;
+        if(AsIdeograph(node)->inUnicode() && CJKsymFallback(AsIdeograph(node)->GetIdeo()) != 0) return false;
+        if(HasCachedAtomicComponent(node,axis,inverse)) return true;
+        const auto definitions = FindIDS(*AsIdeograph(node));
+        return std::all_of(definitions.begin(),definitions.end(),[](IDS* definition) { return IsStroke(definition); });
+    };
+    const auto direction = [&](Pattern* input, Pattern* arrangement, bool inverse) {
+        const IDCtype axis = HVArrangementType(arrangement);
+        if(axis == IDC_UNKNOWN) return false;
+        if(HVArrangementType(input) == axis) {
+            const auto& a = input->GetpIDSRef();
+            const auto& b = arrangement->GetpIDSRef();
+            // 纯终端 HV 没有可生成的子视图；其普通规范化匹配已在上层尝试。
+            if(std::all_of(a.begin(),a.end(),[&](const IDSOwner& child) { return atomic(child.get(),axis,inverse); })) return false;
+            if(!a.empty() && !b.empty())
+                for(bool last: {false,true}) {
+                    IDS* x = (last ? a.back() : a.front()).get();
+                    IDS* y = (last ? b.back() : b.front()).get();
+                    // 两端都是不可沿 HV 展开的具名字形时，内部重排不会改变该端点。
+                    if(!IsIdeograph(x) || !IsIdeograph(y) || !atomic(x,axis,inverse) || !atomic(y,axis,!inverse)) continue;
+                    if(!IDSequal(x,y) && !(inverse ? IDSmatch(x,y) : IDSmatch(y,x))) return false;
+                }
+        }
+        const EnclosureViewVisitor accept =
+            [&](Pattern* view,const std::vector<EnclosurePathMapping>& mapping) {
+                _variableBindings = bindings.GetSaved();
+                ScopedBoolean scope(_matchingHVEnclosureView,true);
+                Pattern* actual = inverse ? view : arrangement;
+                Pattern* wanted = inverse ? arrangement : view;
+                if(!MatchNormalizedPatterns(actual,wanted)) return false;
+                if(paths) {
+                    const size_t saved = paths->size();
+                    TraceEnclosureView(actual,wanted,mapping,inverse,candidatePath,queryPath,*paths);
+                    if(paths->size() == saved) return false;
+                }
+                return true;
+            };
+        return inverse ? VisitComponentLayouts(QueryLayoutKind::Structure,input,axis,true,candidatePath,accept)
+            : VisitQueryLayouts(QueryLayoutKind::Structure,input,axis,queryPath,accept);
+    };
+    if(direction(candidate,query,true)) return finish(true);
+    _variableBindings = bindings.GetSaved();
+    return finish(direction(query,candidate,false));
+}
+
+bool IDSdatabase::MatchOverlayLayout(Pattern* candidate, Pattern* query,
+    std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath) {
+    if(_constrainOverlapForMatch || _ignoreOverlayStructureForMatch) return false;
+    VariableBindingScope bindings(_variableBindings);
+    const auto direction = [&](Pattern* overlay, Pattern* arrangement, bool candidateView) {
+        if(overlay->GetIDC() != IDC_OVERLAY || HVArrangementType(arrangement) != IDC_VERTICAL_ARRANGE)
+            return false;
+        return VisitComponentLayouts(QueryLayoutKind::Overlay,overlay,IDC_VERTICAL_ARRANGE,candidateView,
+            candidateView ? candidatePath : queryPath,
+            [&](Pattern* view, const std::vector<EnclosurePathMapping>& mapping) {
+                Pattern normalized(IDC_VERTICAL_ARRANGE, BorrowPatternIDS(arrangement), SIZE_MAX,
+                    nullptr, {}, 0, arrangement->GetHVOriginRanges());
+                _variableBindings = bindings.GetSaved();
+                Pattern* actual = candidateView ? view : &normalized;
+                Pattern* wanted = candidateView ? &normalized : view;
+                bool matched;
+                {
+                    ScopedBoolean scope(_matchingHVEnclosureView, true);
+                    matched = MatchNormalizedPatterns(actual, wanted);
+                }
+                // 查询为交叠式时，原候选的父 HV 也可能需要展开其原始交叠子树。
+                if(!matched && !candidateView) {
+                    _variableBindings = bindings.GetSaved();
+                    matched = MatchHVEnclosureViews(actual,wanted);
+                }
+                if(!matched) return false;
+                if(paths != nullptr) {
+                    const size_t saved = paths->size();
+                    ScopedBoolean scope(_matchingHVEnclosureView, candidateView || _matchingHVEnclosureView);
+                    TraceEnclosureView(actual, wanted, mapping, candidateView, candidatePath, queryPath, *paths);
+                    if(paths->size() == saved) return false;
+                }
+                return true;
+            });
+    };
+    if(direction(candidate,query,true)) return bindings.Finish(true);
+    _variableBindings = bindings.GetSaved();
+    return bindings.Finish(direction(query,candidate,false));
+}
+
+bool IDSdatabase::MatchReassociatedEnclosure(Pattern* candidate, Pattern* query,
+    std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath) {
+    if(MatchCornerEnclosureLayout(candidate, query, paths, candidatePath, queryPath)) return true;
+    if(MatchVerticalEnclosureLayout(candidate, query, paths, candidatePath, queryPath)) return true;
+    if(MatchVerticalEnclosurePromotion(candidate, query, paths, candidatePath, queryPath)) return true;
     auto tryDirection = [&](Pattern* enclosure, Pattern* arrangement, bool enclosureIsCandidate) {
+        // 两边、上/下三边包围均由各自的条件视图处理；这里只保留左/右三边恒等关系。
+        if(IsCornerEnclosure(enclosure->GetIDC()) || enclosure->GetIDC() == IDC_SURROUND_ABOVE ||
+            enclosure->GetIDC() == IDC_SURROUND_BELOW) return false;
         const IDCtype arrangeIDC = arrangement->GetIDC();
         const int edge = ReassociatedEnclosureEdge(enclosure->GetIDC(), arrangeIDC);
         if(edge == 0) return false;
@@ -3624,6 +3520,9 @@ bool IDSdatabase::MatchReassociatedEnclosure(Pattern* candidate, Pattern* query)
     };
 
     auto tryPromote = [&](Pattern* arrangement, Pattern* enclosure, bool arrangementIsCandidate) {
+        // 明确的右式仍可正向组合；禁止从查询右式反造候选左式，绕过逆推条件。
+        if(!arrangementIsCandidate && (IsCornerEnclosure(enclosure->GetIDC()) ||
+               enclosure->GetIDC() == IDC_SURROUND_ABOVE || enclosure->GetIDC() == IDC_SURROUND_BELOW)) return false;
         const IDCtype arrangeIDC = arrangement->GetIDC();
         const int edge = ReassociatedEnclosureEdge(enclosure->GetIDC(), arrangeIDC);
         if(edge == 0 || PatternChildCount(arrangement) < 2 || PatternChildCount(enclosure) != 2 ||
@@ -3643,7 +3542,8 @@ bool IDSdatabase::MatchReassociatedEnclosure(Pattern* candidate, Pattern* query)
         else if(IsIdeograph(enclosingChild))
             expansions = FindIDS(*AsIdeograph(enclosingChild));
 
-        for(IDS* expansion: expansions) {
+        for(size_t expansionIndex = 0; expansionIndex < expansions.size(); ++expansionIndex) {
+            IDS* expansion = expansions[expansionIndex];
             if(!IsPattern(expansion)) continue;
             Pattern* inner = AsPattern(expansion);
             if(inner->GetIDC() != enclosure->GetIDC() || PatternChildCount(inner) != 2 ||
@@ -3657,8 +3557,24 @@ bool IDSdatabase::MatchReassociatedEnclosure(Pattern* candidate, Pattern* query)
                 arrangement->GetHVOriginRanges());
             Pattern promoted(enclosure->GetIDC(), {&joinedWrapper, PatternChild(inner, 1)});
             if(arrangementIsCandidate ? MatchNormalizedPatterns(&promoted, enclosure)
-                                      : MatchNormalizedPatterns(enclosure, &promoted))
+                                      : MatchNormalizedPatterns(enclosure, &promoted)) {
+                if(paths != nullptr && arrangementIsCandidate) {
+                    // 提升后的外框由多个原节点构成；保留各节点的真实路径，不伪造候选子树。
+                    std::string innerPath = candidatePath + "/child[" + std::to_string(boundary) + "]";
+                    if(IsIdeograph(enclosingChild)) innerPath += ".ids[" + std::to_string(expansionIndex) + "]";
+                    auto append = [&](const std::string& q, const std::string& p) {
+                        IDSMatchPath record;
+                        record.queryPath = q;
+                        record.path = p;
+                        paths->push_back(std::move(record));
+                    };
+                    for(size_t index = 0; index < PatternChildCount(arrangement); ++index)
+                        append(queryPath + "/child[0]", index == boundary ? innerPath + "/child[0]"
+                            : candidatePath + "/child[" + std::to_string(index) + "]");
+                    append(queryPath + "/child[1]", innerPath + "/child[1]");
+                }
                 return true;
+            }
         }
         return false;
     };
@@ -3673,208 +3589,1436 @@ bool IDSdatabase::MatchReassociatedEnclosure(Pattern* candidate, Pattern* query)
     return bindings.Finish(tryPromote(query, candidate, false));
 }
 
-bool IDSdatabase::MatchInternalEnclosureReassociation(Pattern* candidate, Pattern* query) {
-    if(candidate->GetIDC() != query->GetIDC() || PatternChildCount(candidate) != 2 ||
-        PatternChildCount(query) != 2 || candidate->GetOptionalInt() != 0 ||
-        (query->GetOptionalInt() != 0 && query->GetOptionalInt() != IDS_ANY_SURROUND_POSITION))
+bool IDSdatabase::MatchInternalEnclosureReassociation(Pattern* candidate, Pattern* query,
+    std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath) {
+    if(_strictEnclosureMatchForMatch || candidate->GetIDC() != query->GetIDC() ||
+        PatternChildCount(candidate) != 2 || PatternChildCount(query) != 2 ||
+        candidate->GetOptionalInt() != 0 ||
+        (query->GetOptionalInt() != 0 && query->GetOptionalInt() != IDS_ANY_SURROUND_POSITION) ||
+        !candidate->GetHVOriginRanges().empty() || !query->GetHVOriginRanges().empty())
         return false;
 
-    const IDCtype surround = candidate->GetIDC();
+    const IDCtype surround = query->GetIDC();
     bool compatible = false;
-    for(const SurroundEqualSyntax& syntax: SurroundEqualTable)
-        if(syntax.surround == surround) {
-            compatible = true;
-            break;
-        }
+    for(const auto& syntax: SurroundEqualTable)
+        if(syntax.surround == surround) compatible = true;
     if(!compatible) return false;
 
-    auto expansionsFor = [&](IDS* child) {
-        if(IsPattern(child)) return std::vector<IDS*>{child};
-        return IsIdeograph(child) ? FindIDS(*AsIdeograph(child)) : std::vector<IDS*>{};
-    };
+    const bool vertical = surround == IDC_SURROUND_UPPERLEFT || surround == IDC_SURROUND_UPPERRIGHT ||
+        surround == IDC_SURROUND_ABOVE || surround == IDC_SURROUND_BELOW;
+    const IDCtype defaultAxis = vertical ? IDC_VERTICAL_ARRANGE : IDC_HORIZONAL_ARRANGE;
 
+    // 只对结论 S(S(A,B),C) 逆向寻找前提，不能从共同结论反推其他前提。
+    IDS* wrapper = PatternChild(query, 0);
+    const std::vector<IDS*> expansions = IsPattern(wrapper) ? std::vector<IDS*>{wrapper}
+        : IsIdeograph(wrapper) ? FindIDS(*AsIdeograph(wrapper)) : std::vector<IDS*>{};
     VariableBindingScope bindings(_variableBindings);
-    auto tryMatch = [&](Pattern* transformed, Pattern* target, bool sourceIsCandidate) {
-        _variableBindings = bindings.GetSaved();
-        return sourceIsCandidate ? MatchNormalizedPatterns(transformed, target)
-                                 : MatchNormalizedPatterns(target, transformed);
-    };
-    auto trySource = [&](Pattern* source, Pattern* target, bool sourceIsCandidate) {
-        for(bool leftForm: {true, false}) {
-            IDS* child = PatternChild(source, leftForm ? 0 : 1);
-            for(IDS* expansion: expansionsFor(child)) {
-                if(!IsPattern(expansion)) continue;
-                Pattern* inner = AsPattern(expansion);
-                if(inner->GetIDC() != surround || PatternChildCount(inner) != 2 ||
-                    inner->GetOptionalInt() != 0 || !inner->GetHVOriginRanges().empty())
-                    continue;
+    for(size_t expansionIndex = 0; expansionIndex < expansions.size(); ++expansionIndex) {
+        if(!IsPattern(expansions[expansionIndex])) continue;
+        Pattern* inner = AsPattern(expansions[expansionIndex]);
+        if(inner->GetIDC() != surround || PatternChildCount(inner) != 2 ||
+            inner->GetOptionalInt() != 0 || !inner->GetHVOriginRanges().empty()) continue;
 
-                IDS* a = leftForm ? PatternChild(inner, 0) : PatternChild(source, 0);
-                IDS* b = leftForm ? PatternChild(inner, 1) : PatternChild(inner, 0);
-                IDS* c = leftForm ? PatternChild(source, 1) : PatternChild(inner, 1);
-                Pattern regroupedInner(surround, leftForm ? std::vector<IDS*>{b, c}
-                                                         : std::vector<IDS*>{a, b});
-                Pattern regrouped(surround, leftForm ? std::vector<IDS*>{a, &regroupedInner}
-                                                     : std::vector<IDS*>{&regroupedInner, c});
-                if(tryMatch(&regrouped, target, sourceIsCandidate)) return true;
+        IDS* a = PatternChild(inner, 0);
+        IDS* b = PatternChild(inner, 1);
+        IDS* c = PatternChild(query, 1);
+        std::string expandedQueryPath = queryPath + "/child[0]";
+        if(IsIdeograph(wrapper)) expandedQueryPath += ".ids[" + std::to_string(expansionIndex) + "]";
 
-                if(_strictEnclosureMatchForMatch) continue;
-                // 查询与候选两侧都可沿包围方向展开；定位数字与 HV 来源边界仍由上方条件限制。
-                for(const SurroundEqualSyntax& syntax: SurroundEqualTable) {
-                    if(syntax.surround != surround) continue;
-                    const std::vector<IDS*> children =
-                        syntax.surroundedOnFirst ? std::vector<IDS*>{c, b} : std::vector<IDS*>{b, c};
-                    Pattern arrangement(syntax.arrange, children);
-                    Pattern relaxed(surround, {a, &arrangement});
-                    if(tryMatch(&relaxed, target, sourceIsCandidate)) return true;
-                    const IDCtype binaryIDC = syntax.arrange == IDC_VERTICAL_ARRANGE ? IDC_ABOVE_BELOW : IDC_LEFT_RIGHT;
-                    Pattern rawArrangement(binaryIDC, children);
-                    Pattern rawRelaxed(surround, {a, &rawArrangement});
-                    if(tryMatch(&rawRelaxed, target, sourceIsCandidate)) return true;
+        auto tryPremise = [&](Pattern* premise, bool reverse, size_t bWidth = 1) {
+            _variableBindings = bindings.GetSaved();
+            if(!MatchNormalizedPatterns(candidate, premise)) return false;
+            if(paths == nullptr) return true;
 
-                    if(sourceIsCandidate || !IsIdeograph(b) || !AsIdeograph(b)->inUnicode() ||
-                        IsSingleStrokeIdeograph(*AsIdeograph(b)) || !IsPattern(PatternChild(target, 1)) ||
-                        HVArrangementType(AsPattern(PatternChild(target, 1))) != syntax.arrange)
-                        continue;
-                    _variableBindings = bindings.GetSaved();
-                    if(!IDSmatch(PatternChild(target, 0), a)) continue;
-
-                    const Ideograph& component = *AsIdeograph(b);
-                    const auto variants = _cache_IdeoSuffixLookup.find(Ideograph(component.GetIdeo()));
-                    if(variants == _cache_IdeoSuffixLookup.end()) continue;
-                    for(const VSandSuffix& variant: variants->second) {
-                        Ideograph glyph(component.GetIdeo(), variant.vs, variant.suffix);
-                        if(glyph == component) continue;
-                        for(IDS* definition: FindIDS(glyph)) {
-                            if(!IsPattern(definition)) continue;
-                            Pattern* expanded = AsPattern(definition);
-                            if(HVArrangementType(expanded) != syntax.arrange ||
-                                !expanded->GetHVOriginRanges().empty())
-                                continue;
-                            std::vector<IDS*> flattened;
-                            if(syntax.surroundedOnFirst) flattened.push_back(c);
-                            for(IDS* node: BorrowPatternIDS(expanded)) flattened.push_back(node);
-                            if(!syntax.surroundedOnFirst) flattened.push_back(c);
-                            Pattern variantArrangement(syntax.arrange, flattened);
-                            Pattern variantQuery(surround, {a, &variantArrangement});
-                            if(tryMatch(&variantQuery, target, false)) return true;
-                        }
+            VariableBindingScope traceBindings(_variableBindings);
+            std::vector<IDSMatchPath> generated;
+            if(!FindMatchPath(candidate, premise, candidatePath, "root", generated)) return true;
+            const std::string atomQueries[] = {
+                expandedQueryPath + "/child[0]", expandedQueryPath + "/child[1]", queryPath + "/child[1]"};
+            std::vector<std::string> prefixes = {"root/child[0]", "root/child[0:1]"};
+            std::vector<size_t> atoms = {0, 0};
+            for(size_t index = 0; index <= bWidth; ++index) {
+                prefixes.push_back("root/child[1]/child[" + std::to_string(index) + "]");
+                atoms.push_back(index == (reverse ? 0 : bWidth) ? 2 : 1);
+                prefixes.push_back("root/child[1]/child[" + std::to_string(index) + ":" +
+                    std::to_string(index + 1) + "]");
+                atoms.push_back(index == (reverse ? 0 : bWidth) ? 2 : 1);
+            }
+            for(auto& record: generated) {
+                bool mapped = false;
+                for(size_t index = 0; index < prefixes.size(); ++index) {
+                    const std::string& prefix = prefixes[index];
+                    if(record.queryPath == prefix || record.queryPath.compare(0, prefix.size() + 1, prefix + "/") == 0 ||
+                        record.queryPath.compare(0, prefix.size() + 1, prefix + ".") == 0) {
+                        const std::string suffix = record.queryPath.substr(prefix.size());
+                        record.queryPath = atomQueries[atoms[index]];
+                        if(bWidth == 1 || atoms[index] != 1)
+                            record.queryPath += suffix;
+                        mapped = true;
+                        break;
                     }
                 }
+                if(!mapped) record.queryPath = queryPath;
+                paths->push_back(std::move(record));
+            }
+            return true;
+        };
+
+        Pattern nested(surround, {b, c});
+        Pattern nestedPremise(surround, {a, &nested});
+        if(tryPremise(&nestedPremise, false)) return bindings.Finish(true);
+
+        for(const auto& syntax: SurroundEqualTable) {
+            if(syntax.surround != surround) continue;
+            if(syntax.arrange != defaultAxis) continue;
+            const std::vector<IDS*> children = syntax.surroundedOnFirst
+                ? std::vector<IDS*>{c, b} : std::vector<IDS*>{b, c};
+            Pattern arrangement(syntax.arrange, children);
+            Pattern premise(surround, {a, &arrangement});
+            if(tryPremise(&premise, syntax.surroundedOnFirst)) return bindings.Finish(true);
+            const IDCtype binary = syntax.arrange == IDC_VERTICAL_ARRANGE ? IDC_ABOVE_BELOW : IDC_LEFT_RIGHT;
+            Pattern binaryArrangement(binary, children);
+            Pattern binaryPremise(surround, {a, &binaryArrangement});
+            if(tryPremise(&binaryPremise, syntax.surroundedOnFirst)) return bindings.Finish(true);
+
+            // 普通多笔画部件仍可使用同码位的后缀定义，结构推导方向不因此改变。
+            if(!IsIdeograph(b) || !AsIdeograph(b)->inUnicode() || IsSingleStrokeIdeograph(*AsIdeograph(b))) continue;
+            const Ideograph& component = *AsIdeograph(b);
+            const auto variants = _cache_IdeoSuffixLookup.find(Ideograph(component.GetIdeo()));
+            if(variants == _cache_IdeoSuffixLookup.end()) continue;
+            for(const auto& variant: variants->second) {
+                Ideograph glyph(component.GetIdeo(), variant.vs, variant.suffix);
+                if(glyph == component) continue;
+                for(IDS* definition: FindIDS(glyph)) {
+                    if(!IsPattern(definition)) continue;
+                    Pattern* expanded = AsPattern(definition);
+                    if(HVArrangementType(expanded) != syntax.arrange || !expanded->GetHVOriginRanges().empty()) continue;
+                    std::vector<IDS*> flattened;
+                    if(syntax.surroundedOnFirst) flattened.push_back(c);
+                    for(IDS* node: BorrowPatternIDS(expanded)) flattened.push_back(node);
+                    if(!syntax.surroundedOnFirst) flattened.push_back(c);
+                    Pattern variantArrangement(syntax.arrange, flattened);
+                    Pattern variantPremise(surround, {a, &variantArrangement});
+                    if(tryPremise(&variantPremise, syntax.surroundedOnFirst, PatternChildCount(expanded)))
+                        return bindings.Finish(true);
+                }
+            }
+        }
+    }
+    // 反向补偿只拆实际候选的左包围，不串联本函数生成的推导式。
+    IDS* actualWrapper = PatternChild(candidate, 0);
+    const std::vector<IDS*> actualExpansions = IsPattern(actualWrapper) ? std::vector<IDS*>{actualWrapper}
+        : IsIdeograph(actualWrapper) ? FindIDS(*AsIdeograph(actualWrapper)) : std::vector<IDS*>{};
+    for(size_t index = 0; index < actualExpansions.size(); ++index) {
+        if(!IsPattern(actualExpansions[index])) continue;
+        Pattern* inner = AsPattern(actualExpansions[index]);
+        if(inner->GetIDC() != surround || PatternChildCount(inner) != 2 ||
+            inner->GetOptionalInt() != 0 || !inner->GetHVOriginRanges().empty()) continue;
+        IDS* a = PatternChild(inner, 0);
+        IDS* b = PatternChild(inner, 1);
+        IDS* c = PatternChild(candidate, 1);
+        std::string innerPath = candidatePath + "/child[0]";
+        if(IsIdeograph(actualWrapper)) innerPath += ".ids[" + std::to_string(index) + "]";
+        const std::string atoms[] = {innerPath + "/child[0]", innerPath + "/child[1]", candidatePath + "/child[1]"};
+        auto tryLayout = [&](Pattern* derived, bool reverse) {
+            _variableBindings = bindings.GetSaved();
+            if(!MatchNormalizedPatterns(derived, query)) return false;
+            if(paths == nullptr) return true;
+            VariableBindingScope traceBindings(_variableBindings);
+            std::vector<IDSMatchPath> generated;
+            IDS* wantedInner = PatternChild(query, 1);
+            Pattern* derivedInner = AsPattern(PatternChild(derived, 1));
+            bool tracedAtoms = IsPattern(wantedInner) && PatternChildCount(AsPattern(wantedInner)) == 2 &&
+                (AsPattern(wantedInner)->GetIDC() == derivedInner->GetIDC() ||
+                    (HVArrangementType(derivedInner) != IDC_UNKNOWN &&
+                     HVArrangementType(derivedInner) == HVArrangementType(AsPattern(wantedInner))));
+            auto appendPart = [&](IDS* actual, IDS* wanted, const std::string& p, const std::string& q) {
+                std::vector<IDSMatchPath> part;
+                if(!FindMatchPath(actual, wanted, p, q, part)) return false;
+                for(auto& record: part) generated.push_back(std::move(record));
+                return true;
+            };
+            if(tracedAtoms) {
+                tracedAtoms = appendPart(PatternChild(derived, 0), PatternChild(query, 0),
+                    "root/child[0]", queryPath + "/child[0]");
+                for(size_t child = 0; child < 2 && tracedAtoms; ++child) {
+                    const std::string segment = "/child[1]/child[" + std::to_string(child) + "]";
+                    tracedAtoms = appendPart(PatternChild(derivedInner, child), PatternChild(AsPattern(wantedInner), child),
+                        "root" + segment, queryPath + segment);
+                }
+            }
+            if(!tracedAtoms) {
+                generated.clear();
+                if(!FindMatchPath(derived, query, "root", queryPath, generated)) return true;
+            }
+            const std::string prefixes[] = {"root/child[0]", "root/child[1]/child[0]", "root/child[1]/child[1]"};
+            const size_t mapping[] = {0, reverse ? 2U : 1U, reverse ? 1U : 2U};
+            for(auto& record: generated) {
+                bool mapped = false;
+                for(size_t atom = 0; atom < 3; ++atom) {
+                    const auto& prefix = prefixes[atom];
+                    if(record.path == prefix || record.path.compare(0, prefix.size() + 1, prefix + "/") == 0 ||
+                        record.path.compare(0, prefix.size() + 1, prefix + ".") == 0) {
+                        record.path = atoms[mapping[atom]] + record.path.substr(prefix.size());
+                        mapped = true;
+                        break;
+                    }
+                }
+                if(!mapped) record.path = candidatePath;
+                paths->push_back(std::move(record));
+            }
+            return true;
+        };
+        const bool reverse = surround == IDC_SURROUND_LOWERRIGHT || surround == IDC_SURROUND_BELOW ||
+            surround == IDC_SURROUND_RIGHT;
+        const std::vector<IDS*> children = reverse ? std::vector<IDS*>{c, b} : std::vector<IDS*>{b, c};
+        Pattern arrangement(defaultAxis, children);
+        Pattern derived(surround, {a, &arrangement});
+        if(tryLayout(&derived, reverse)) return bindings.Finish(true);
+        Pattern binary(vertical ? IDC_ABOVE_BELOW : IDC_LEFT_RIGHT, children);
+        Pattern binaryDerived(surround, {a, &binary});
+        if(tryLayout(&binaryDerived, reverse)) return bindings.Finish(true);
+
+        const auto uses = _cache_EnclosureComponents.find(surround);
+        if(uses != _cache_EnclosureComponents.end() && uses->second.count(b->toString()) != 0) {
+            Pattern nested(surround, {b, c});
+            Pattern nestedDerived(surround, {a, &nested});
+            if(tryLayout(&nestedDerived, false)) return bindings.Finish(true);
+        }
+    }
+    return false;
+}
+
+bool IDSdatabase::IsEnclosureBoundaryStroke(IDS* ids) const {
+    // 这里判断完整笔形，而非“一画”或“含有名单中的笔画”；后缀不得借用其他字形。
+    static const std::unordered_set<std::string> names = {
+        "H", "T", "S", "Sg", "P", "D", "N", "Wg", "Ng", "Hg", "Pg"};
+    static const std::unordered_set<uint32_t> codepoints = {
+        0x4E00, 0x31C0, 0x4E28, 0x31DA, 0x31D2, 0x4E3F, 0x4E36,
+        0x31CF, 0x31C1, 0x31C2, 0x31C3, 0x31D6, 0x31E2};
+    std::unordered_set<Ideograph, Ideograph_Hash> visiting;
+    std::function<bool(IDS*)> recognize = [&](IDS* node) {
+        if(IsStroke(node)) {
+            Stroke* stroke = AsStroke(node);
+            const auto tokens = stroke->GetStroke();
+            if(tokens.size() != 1 || tokens[0].neg || !stroke->GetBreakPos().empty() ||
+                !stroke->GetCrossData().empty() || stroke->isEnclosed()) return false;
+            if(names.count(tokens[0].stroke) != 0) return true;
+            const std::u32string text = utf8::utf8to32(tokens[0].stroke);
+            if(text.size() != 1 || text[0] <= 0x7f) return false;
+            Ideograph glyph{uint32_t(text[0])};
+            return recognize(&glyph);
+        }
+        if(!IsIdeograph(node)) return false;
+        const Ideograph glyph = *AsIdeograph(node);
+        if(!visiting.insert(glyph).second) return false;
+        bool matched = false;
+        const auto raw = _rawIDSDB.find(glyph);
+        if(raw != _rawIDSDB.end()) {
+            for(const auto& definition: raw->second)
+                if(recognize(definition.get())) {
+                    matched = true;
+                    break;
+                }
+        } else if(glyph.inUnicode() && glyph.GetVS() == 0 && glyph.GetSuffix().empty()) {
+            matched = codepoints.count(glyph.GetIdeo()) != 0;
+            if(!matched) {
+                const uint32_t cp = CJKsymFallback(glyph.GetIdeo());
+                if(cp != 0) {
+                    Ideograph fallback(cp);
+                    matched = recognize(&fallback);
+                }
+            }
+        }
+        visiting.erase(glyph);
+        return matched;
+    };
+    return recognize(ids);
+}
+
+IDSOwner IDSdatabase::UnwrapOwnEnclosureOrigin(IDS* wrapper, Pattern* inner, IDCtype axis) const {
+    if(!IsIdeograph(wrapper) || inner->GetHVOriginRanges().empty()) return {};
+    const Ideograph& glyph = *AsIdeograph(wrapper);
+    const auto raw = _rawIDSDB.find(glyph);
+    if(raw == _rawIDSDB.end()) return {};
+    const size_t count = PatternChildCount(inner);
+    bool originalSplit = false;
+    for(const auto& definition: raw->second) {
+        if(!IsPattern(definition.get())) continue;
+        Pattern* original = AsPattern(definition.get());
+        if(HVArrangementType(original) != axis || PatternChildCount(original) != count ||
+            !original->GetHVOriginRanges().empty()) continue;
+        bool sameChildren = true;
+        for(size_t child = 0; child < count; ++child)
+            if(!IDSequal(PatternChild(original, child), PatternChild(inner, child))) {
+                sameChildren = false;
+                break;
+            }
+        if(sameChildren) { originalSplit = true; break; }
+    }
+    if(!originalSplit) return {};
+    std::vector<HVOriginRange> origins;
+    for(const auto& origin: inner->GetHVOriginRanges())
+        if(origin.glyph != glyph.toString() || origin.first != 0 || origin.last != count)
+            origins.push_back(origin);
+    if(origins.size() == inner->GetHVOriginRanges().size()) return {};
+    // 原式明确给出的拆分不受自身整段标记阻挡，其他来源和显式注解仍保留。
+    return IDSOwner(new Pattern(axis, BorrowPatternIDS(inner), inner->GetPreferSplitPoint(),
+        nullptr, {}, 0, std::move(origins)));
+}
+
+bool IDSdatabase::VisitThreeSidedEnclosureLayouts(Pattern* enclosure, IDCtype axis, bool inverse,
+    const std::string& sourcePath, const EnclosureViewVisitor& visitor) {
+    if(_strictEnclosureMatchForMatch) return false;
+    struct Rule {
+        IDCtype surround, axis, firstCorner, lastCorner;
+    };
+    static const Rule rules[] = {
+        {IDC_SURROUND_ABOVE, IDC_HORIZONAL_ARRANGE, IDC_SURROUND_UPPERLEFT, IDC_SURROUND_UPPERRIGHT},
+        {IDC_SURROUND_BELOW, IDC_HORIZONAL_ARRANGE, IDC_SURROUND_LOWERLEFT, IDC_SURROUND_LOWERRIGHT},
+        {IDC_SURROUND_LEFT, IDC_VERTICAL_ARRANGE, IDC_SURROUND_UPPERLEFT, IDC_SURROUND_LOWERLEFT},
+        {IDC_SURROUND_RIGHT, IDC_VERTICAL_ARRANGE, IDC_SURROUND_UPPERRIGHT, IDC_SURROUND_LOWERRIGHT},
+    };
+    const auto childPath = [](const std::string& base, size_t index) {
+        return base + "/child[" + std::to_string(index) + "]";
+    };
+    for(const Rule& rule: rules) {
+        if(enclosure->GetIDC() != rule.surround || axis != rule.axis ||
+            PatternChildCount(enclosure) != 2 || !enclosure->GetHVOriginRanges().empty() ||
+            (enclosure->GetOptionalInt() != 0 &&
+                (inverse || enclosure->GetOptionalInt() != IDS_ANY_SURROUND_POSITION))) continue;
+        IDS* wrapper = PatternChild(enclosure,0);
+        const auto expansions = IsPattern(wrapper) ? std::vector<IDS*>{wrapper}
+            : IsIdeograph(wrapper) ? FindIDS(*AsIdeograph(wrapper)) : std::vector<IDS*>{};
+        for(size_t definition = 0; definition < expansions.size(); ++definition) {
+            if(!IsPattern(expansions[definition])) continue;
+            Pattern* inner = AsPattern(expansions[definition]);
+            const size_t count = PatternChildCount(inner);
+            if(HVArrangementType(inner) != axis || count < 2) continue;
+            IDSOwner own = UnwrapOwnEnclosureOrigin(wrapper,inner,axis);
+            if(own) inner = AsPattern(own.get());
+            std::string base = childPath(sourcePath,0);
+            if(IsIdeograph(wrapper)) base += ".ids["+std::to_string(definition)+"]";
+            // 三段外框的中段与内容相邻排列；⿶ 只有右式到左式的组合方向。
+            const bool ternaryFrame = rule.surround == IDC_SURROUND_BELOW ? !inverse
+                : HasEnclosureUnitCode(wrapper,rule.surround == IDC_SURROUND_ABOVE ? 0x9B25U : 0x5DE5U);
+            if(ternaryFrame && count >= 3) {
+                for(size_t left = 1; left+1 < count; ++left)
+                    for(size_t right = left+1; right < count; ++right) {
+                        const size_t cuts[] = {0,left,right,count};
+                        std::vector<HVOriginRange> ranges[3];
+                        bool valid = true;
+                        for(auto origin: inner->GetHVOriginRanges()) {
+                            size_t part = 0;
+                            while(part < 3 && origin.first >= cuts[part+1]) ++part;
+                            if(part == 3 || origin.last > cuts[part+1]) { valid = false; break; }
+                            origin.first -= cuts[part]; origin.last -= cuts[part];
+                            ranges[part].push_back(std::move(origin));
+                        }
+                        if(!valid) continue;
+                        IDSOwner groups[3];
+                        IDS* units[3] = {};
+                        for(size_t part = 0; part < 3; ++part) {
+                            const size_t first = cuts[part], last = cuts[part+1];
+                            if(last-first == 1) {
+                                units[part] = PatternChild(inner,first);
+                                for(const auto& origin: ranges[part])
+                                    if(origin.glyph != units[part]->toString()) valid = false;
+                            } else {
+                                std::vector<IDS*> children;
+                                for(size_t i = first; i < last; ++i) children.push_back(PatternChild(inner,i));
+                                groups[part].reset(new Pattern(axis,children,SIZE_MAX,nullptr,{},0,ranges[part]));
+                                units[part] = groups[part].get();
+                            }
+                        }
+                        if(!valid) continue;
+                        if(rule.surround != IDC_SURROUND_BELOW &&
+                            (!HasEnclosureUnitCode(units[0],rule.surround == IDC_SURROUND_ABOVE ? 0x4E28U : 0x4E00U) ||
+                             !HasEnclosureUnitCode(units[2],rule.surround == IDC_SURROUND_ABOVE ? 0x4E85U : 0x4E00U))) continue;
+                        const bool contentFirst = rule.surround == IDC_SURROUND_BELOW || rule.surround == IDC_SURROUND_RIGHT;
+                        IDS* content = PatternChild(enclosure,1);
+                        Pattern middle(axis == IDC_VERTICAL_ARRANGE ? IDC_HORIZONAL_ARRANGE : IDC_VERTICAL_ARRANGE,
+                            contentFirst ? std::vector<IDS*>{content,units[1]} : std::vector<IDS*>{units[1],content});
+                        std::vector<IDS*> children;
+                        std::vector<EnclosurePathMapping> mapping;
+                        std::vector<HVOriginRange> origins;
+                        for(size_t i = 0; i < left; ++i) {
+                            mapping.push_back({childPath("root",children.size()),{childPath(base,i)}});
+                            children.push_back(PatternChild(inner,i));
+                        }
+                        origins = ranges[0];
+                        const std::string prefix = childPath("root",children.size());
+                        const std::string bPrefix = childPath(prefix,contentFirst ? 1 : 0);
+                        std::vector<std::string> bPaths;
+                        for(size_t i = left; i < right; ++i) {
+                            bPaths.push_back(childPath(base,i));
+                            if(right-left > 1) mapping.push_back({childPath(bPrefix,i-left),{childPath(base,i)}});
+                        }
+                        mapping.push_back({bPrefix,bPaths});
+                        mapping.push_back({childPath(prefix,contentFirst ? 0 : 1),{childPath(sourcePath,1)}});
+                        bPaths.push_back(childPath(sourcePath,1));
+                        mapping.push_back({prefix,std::move(bPaths)});
+                        children.push_back(&middle);
+                        const size_t offset = children.size();
+                        for(size_t i = right; i < count; ++i) {
+                            mapping.push_back({childPath("root",children.size()),{childPath(base,i)}});
+                            children.push_back(PatternChild(inner,i));
+                        }
+                        for(auto origin: ranges[2]) {
+                            origin.first += offset; origin.last += offset;
+                            origins.push_back(std::move(origin));
+                        }
+                        Pattern layout(axis,children,SIZE_MAX,nullptr,{},0,std::move(origins));
+                        if(visitor(&layout,mapping)) return true;
+                    }
+            }
+            for(size_t split = 1; split < count; ++split) {
+                std::vector<HVOriginRange> aOrigins, bOrigins;
+                bool crosses = false;
+                for(auto origin: inner->GetHVOriginRanges()) {
+                    if(origin.first < split && split < origin.last) { crosses = true; break; }
+                    if(origin.last <= split) aOrigins.push_back(std::move(origin));
+                    else {
+                        origin.first -= split;
+                        origin.last -= split;
+                        bOrigins.push_back(std::move(origin));
+                    }
+                }
+                const auto redundantSingleOrigin = [&](size_t first, size_t last,
+                                                       std::vector<HVOriginRange>& origins) {
+                    if(last-first != 1 || origins.empty()) return true;
+                    IDS* node = PatternChild(inner,first);
+                    if(!IsIdeograph(node)) return false;
+                    for(const auto& origin: origins)
+                        if(origin.glyph != node->toString()) return false;
+                    origins.clear();
+                    return true;
+                };
+                if(crosses || !redundantSingleOrigin(0,split,aOrigins) ||
+                    !redundantSingleOrigin(split,count,bOrigins)) continue;
+                const auto group = [&](size_t first, size_t last, const std::vector<HVOriginRange>& origins,
+                                       IDSOwner& owner) -> IDS* {
+                    if(last-first == 1) return PatternChild(inner,first);
+                    std::vector<IDS*> children;
+                    for(size_t i = first; i < last; ++i) children.push_back(PatternChild(inner,i));
+                    owner.reset(new Pattern(axis,children,SIZE_MAX,nullptr,{},0,origins));
+                    return owner.get();
+                };
+                IDSOwner aOwner, bOwner;
+                IDS* a = group(0,split,aOrigins,aOwner);
+                IDS* b = group(split,count,bOrigins,bOwner);
+                IDS* content = PatternChild(enclosure,1);
+                for(bool firstCorner: {true,false}) {
+                    // 逆推只外提完整的简单边界笔画；正向组合保留原有语义。
+                    if(inverse && !IsEnclosureBoundaryStroke(firstCorner ? b : a)) continue;
+                    Pattern corner(firstCorner ? rule.firstCorner : rule.lastCorner,
+                        firstCorner ? std::vector<IDS*>{a,content} : std::vector<IDS*>{b,content});
+                    std::vector<IDS*> children;
+                    if(firstCorner) children.push_back(&corner);
+                    const size_t edgeFirst = firstCorner ? split : 0;
+                    const size_t edgeLast = firstCorner ? count : split;
+                    for(size_t i = edgeFirst; i < edgeLast; ++i) children.push_back(PatternChild(inner,i));
+                    if(!firstCorner) children.push_back(&corner);
+                    auto origins = firstCorner ? bOrigins : aOrigins;
+                    if(firstCorner)
+                        for(auto& origin: origins) { ++origin.first; ++origin.last; }
+                    Pattern layout(axis,children,SIZE_MAX,nullptr,{},0,std::move(origins));
+                    std::vector<EnclosurePathMapping> mapping;
+                    const size_t cornerIndex = firstCorner ? 0 : split;
+                    const std::string prefix = childPath("root",cornerIndex);
+                    const size_t nestedFirst = firstCorner ? 0 : split;
+                    const size_t nestedLast = firstCorner ? split : count;
+                    std::vector<std::string> nestedPaths;
+                    for(size_t i = nestedFirst; i < nestedLast; ++i) {
+                        nestedPaths.push_back(childPath(base,i));
+                        if(nestedLast-nestedFirst > 1)
+                            mapping.push_back({childPath(prefix+"/child[0]",i-nestedFirst),{childPath(base,i)}});
+                    }
+                    mapping.push_back({prefix+"/child[0]",nestedPaths});
+                    mapping.push_back({prefix+"/child[1]",{childPath(sourcePath,1)}});
+                    nestedPaths.push_back(childPath(sourcePath,1));
+                    mapping.push_back({prefix,std::move(nestedPaths)});
+                    for(size_t i = edgeFirst; i < edgeLast; ++i)
+                        mapping.push_back({childPath("root",firstCorner ? i-split+1 : i),{childPath(base,i)}});
+                    if(visitor(&layout,mapping)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool IDSdatabase::MatchThreeSidedEnclosureLayout(Pattern* candidate, Pattern* query,
+    std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath) {
+    VariableBindingScope bindings(_variableBindings);
+    const auto direction = [&](Pattern* enclosure, Pattern* arrangement, bool inverse) {
+        const IDCtype axis = HVArrangementType(arrangement);
+        if(axis == IDC_UNKNOWN || PatternChildCount(arrangement) < 2) return false;
+        const EnclosureViewVisitor accept =
+            [&](Pattern* layout, const std::vector<EnclosurePathMapping>& mapping) {
+                Pattern normalized(axis,BorrowPatternIDS(arrangement),arrangement->GetPreferSplitPoint(),
+                    nullptr,{},0,arrangement->GetHVOriginRanges());
+                _variableBindings = bindings.GetSaved();
+                Pattern* actual = inverse ? layout : &normalized;
+                Pattern* wanted = inverse ? &normalized : layout;
+                if(!MatchNormalizedPatterns(actual,wanted)) return false;
+                if(paths != nullptr)
+                    TraceEnclosureView(actual,wanted,mapping,inverse,candidatePath,queryPath,*paths);
+                return true;
+            };
+        return inverse ? VisitComponentLayouts(QueryLayoutKind::ThreeSided,enclosure,axis,true,candidatePath,accept)
+            : VisitQueryLayouts(QueryLayoutKind::ThreeSided,enclosure,axis,queryPath,accept);
+    };
+    if(direction(query,candidate,false)) return bindings.Finish(true);
+    _variableBindings = bindings.GetSaved();
+    return bindings.Finish(direction(candidate,query,true));
+}
+
+bool IDSdatabase::IsFullEnclosureBridge(IDS* wrapper, IDS* a, IDS* b, IDCtype axis) const {
+    if(IsIdeograph(a) && IsIdeograph(b)) {
+        const auto& left = *AsIdeograph(a);
+        const auto& right = *AsIdeograph(b);
+        if(left.inUnicode() && right.inUnicode() && left.GetIdeo() == right.GetIdeo()) return true;
+        if(!left.inUnicode() && !right.inUnicode() && left.GetPured() == right.GetPured()) return true;
+    } else if(IsPattern(a) && IsPattern(b) && IDSequal(a, b)) return true;
+
+    const auto exception = [axis](const Ideograph& glyph) {
+        if(!glyph.inUnicode()) return false;
+        if(axis == IDC_VERTICAL_ARRANGE) return glyph.GetIdeo() == 0x8863;
+        return glyph.GetIdeo() == 0x5317 || glyph.GetIdeo() == 0x28E85 ||
+            glyph.GetIdeo() == 0x26951 || glyph.GetIdeo() == 0x884C;
+    };
+    if(IsIdeograph(wrapper)) return exception(*AsIdeograph(wrapper));
+    // 匿名外框只与例外字形的精确缓存式比较，不通过 IWDS 或同 IDS 模糊认同补名。
+    if(!IsPattern(wrapper)) return false;
+    const uint32_t codes[] = {0x8863, 0x5317, 0x28E85, 0x26951, 0x884C};
+    for(uint32_t cp: codes) {
+        Ideograph base(cp);
+        if(!exception(base)) continue;
+        const auto variants = _cache_IdeoSuffixLookup.find(base);
+        if(variants == _cache_IdeoSuffixLookup.end()) continue;
+        for(const auto& variant: variants->second)
+            for(IDS* definition: FindIDS(Ideograph(cp, variant.vs, variant.suffix)))
+                if(IDSequal(wrapper, definition)) return true;
+    }
+    return false;
+}
+
+bool IDSdatabase::VisitFullEnclosureLayouts(Pattern* enclosure, IDCtype axis, bool inverse,
+    const std::string& sourcePath, const EnclosureViewVisitor& visitor) {
+    if(_strictEnclosureMatchForMatch) return false;
+    if(enclosure->GetIDC() != IDC_SURROUND_FULL || PatternChildCount(enclosure) != 2 ||
+        axis == IDC_UNKNOWN || !enclosure->GetHVOriginRanges().empty() ||
+        (enclosure->GetOptionalInt() != 0 &&
+            (inverse || enclosure->GetOptionalInt() != IDS_ANY_SURROUND_POSITION))) return false;
+    IDS* wrapper = PatternChild(enclosure, 0);
+    const auto expansions = IsPattern(wrapper) ? std::vector<IDS*>{wrapper}
+        : IsIdeograph(wrapper) ? FindIDS(*AsIdeograph(wrapper)) : std::vector<IDS*>{};
+    for(size_t expansionIndex = 0; expansionIndex < expansions.size(); ++expansionIndex) {
+        if(!IsPattern(expansions[expansionIndex])) continue;
+        Pattern* inner = AsPattern(expansions[expansionIndex]);
+        const size_t count = PatternChildCount(inner);
+        if(HVArrangementType(inner) != axis || count < 2) continue;
+        IDSOwner namedWrapper = UnwrapOwnEnclosureOrigin(wrapper, inner, axis);
+        if(namedWrapper != nullptr) inner = AsPattern(namedWrapper.get());
+        std::string innerPath = sourcePath + "/child[0]";
+        if(IsIdeograph(wrapper)) innerPath += ".ids[" + std::to_string(expansionIndex) + "]";
+        const auto childPath = [](const std::string& base, size_t index) {
+            return base + "/child[" + std::to_string(index) + "]";
+        };
+        const auto spanPath = [&](size_t first, size_t last) {
+            return last - first == 1 ? childPath(innerPath, first)
+                : innerPath + "/child[" + std::to_string(first) + ":" + std::to_string(last) + "]";
+        };
+        // 原二元定义的边界在 HV 展开后仍须保留，不能把衣的亠拆成任意前缀。
+        const size_t preferred = inner->GetPreferSplitPoint();
+        for(size_t split = 1; split < count; ++split) {
+            const bool validPreferred = preferred < count - 1;
+            if(validPreferred && split != preferred + 1) continue;
+            // 部分已有缓存的 | 位于末尾甚至越界；二节点只有一个合法边界，可安全恢复。
+            if(preferred != SIZE_MAX && !validPreferred && count != 2) continue;
+            std::vector<HVOriginRange> aOrigins, bOrigins;
+            bool crosses = false;
+            for(auto origin: inner->GetHVOriginRanges()) {
+                if(origin.first < split && origin.last > split) { crosses = true; break; }
+                if(origin.last <= split) aOrigins.push_back(std::move(origin));
+                else {
+                    origin.first -= split;
+                    origin.last -= split;
+                    bOrigins.push_back(std::move(origin));
+                }
+            }
+            if(crosses) continue;
+            IDSOwner aOwner, bOwner;
+            auto group = [&](size_t first, size_t last, const std::vector<HVOriginRange>& origins,
+                             IDSOwner& owner) -> IDS* {
+                if(last - first == 1) {
+                    IDS* node = PatternChild(inner, first);
+                    for(const auto& origin: origins)
+                        if(!IsIdeograph(node) || origin.glyph != node->toString()) return nullptr;
+                    return node;
+                }
+                std::vector<IDS*> children;
+                for(size_t i = first; i < last; ++i) children.push_back(PatternChild(inner, i));
+                owner.reset(new Pattern(axis, children, SIZE_MAX, nullptr, {}, 0, origins));
+                return owner.get();
+            };
+            IDS* a = group(0, split, aOrigins, aOwner);
+            IDS* b = group(split, count, bOrigins, bOwner);
+            IDS* c = PatternChild(enclosure, 1);
+            if(a == nullptr || b == nullptr) continue;
+            const bool bridge = IsFullEnclosureBridge(wrapper, a, b, axis);
+            auto tryLayout = [&](int form, IDCtype nestedIDC) {
+                std::vector<IDS*> children;
+                std::vector<EnclosurePathMapping> mapping;
+                std::vector<HVOriginRange> origins;
+                IDSOwner nested;
+                auto append = [&](IDS* value, const std::string& source) {
+                    mapping.push_back({childPath("root", children.size()), {source}});
+                    children.push_back(value);
+                };
+                auto appendSpan = [&](size_t first, size_t last) {
+                    const size_t offset = children.size();
+                    for(size_t i = first; i < last; ++i) append(PatternChild(inner, i), childPath(innerPath, i));
+                    for(auto origin: inner->GetHVOriginRanges())
+                        if(origin.first >= first && origin.last <= last) {
+                            origin.first = origin.first - first + offset;
+                            origin.last = origin.last - first + offset;
+                            origins.push_back(std::move(origin));
+                        }
+                };
+                if(form == 0) {
+                    appendSpan(0, split);
+                    if(IsPattern(c) && HVArrangementType(AsPattern(c)) == axis) {
+                        const size_t offset = children.size();
+                        for(size_t i = 0; i < PatternChildCount(AsPattern(c)); ++i)
+                            append(PatternChild(AsPattern(c), i), childPath(sourcePath + "/child[1]", i));
+                        for(auto origin: AsPattern(c)->GetHVOriginRanges()) {
+                            origin.first += offset;
+                            origin.last += offset;
+                            origins.push_back(std::move(origin));
+                        }
+                    } else append(c, sourcePath + "/child[1]");
+                    appendSpan(split, count);
+                } else {
+                    const bool peelA = form == 1;
+                    if(peelA) appendSpan(0, split);
+                    nested.reset(new Pattern(nestedIDC, {peelA ? b : a, c}));
+                    const std::string prefix = childPath("root", children.size());
+                    const size_t first = peelA ? split : 0, last = peelA ? count : split;
+                    for(size_t i = first; i < last; ++i)
+                        if(last - first > 1)
+                            mapping.push_back({childPath(prefix + "/child[0]", i - first), {childPath(innerPath, i)}});
+                    mapping.push_back({prefix + "/child[0]", {spanPath(first, last)}});
+                    mapping.push_back({prefix + "/child[1]", {sourcePath + "/child[1]"}});
+                    mapping.push_back({prefix, {spanPath(first, last), sourcePath + "/child[1]"}});
+                    children.push_back(nested.get());
+                    if(!peelA) appendSpan(split, count);
+                }
+                Pattern layout(axis, children, SIZE_MAX, nullptr, {}, 0, std::move(origins));
+                return visitor(&layout, mapping);
+            };
+            if(!inverse || bridge) {
+                if(tryLayout(0, IDC_UNKNOWN)) return true;
+                if(inverse) continue;
+            }
+            const IDCtype forB = axis == IDC_VERTICAL_ARRANGE ? IDC_SURROUND_BELOW : IDC_SURROUND_RIGHT;
+            const IDCtype forA = axis == IDC_VERTICAL_ARRANGE ? IDC_SURROUND_ABOVE : IDC_SURROUND_LEFT;
+            const auto hasInstance = [&](IDCtype idc, IDS* outer) {
+                const auto found = _cache_EnclosureComponents.find(idc);
+                return found != _cache_EnclosureComponents.end() && found->second.count(outer->toString()) != 0;
+            };
+            if(!inverse || IsEnclosureBoundaryStroke(a)) {
+                if(tryLayout(1, IDC_SURROUND_FULL)) return true;
+                if((!inverse || hasInstance(forB, b)) && tryLayout(1, forB)) return true;
+            }
+            if(!inverse || IsEnclosureBoundaryStroke(b)) {
+                if(tryLayout(2, IDC_SURROUND_FULL)) return true;
+                if((!inverse || hasInstance(forA, a)) && tryLayout(2, forA)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+void IDSdatabase::TraceEnclosureView(Pattern* actual, Pattern* wanted,
+    const std::vector<EnclosurePathMapping>& mapping, bool candidateView,
+    const std::string& candidatePath, const std::string& queryPath, std::vector<IDSMatchPath>& paths) {
+    VariableBindingScope traceBindings(_variableBindings);
+    std::vector<IDSMatchPath> generated;
+    const auto childPath = [](const std::string& base, size_t index) {
+        return base + "/child[" + std::to_string(index) + "]";
+    };
+    const std::string actualPath = candidateView ? "root" : candidatePath;
+    const std::string wantedPath = candidateView ? queryPath : "root";
+    std::function<bool(IDS*, IDS*, const std::string&, const std::string&)> trace;
+    trace = [&](IDS* value, IDS* pattern, const std::string& p, const std::string& q) {
+        if(IsPattern(value) && IsPattern(pattern) &&
+            AsPattern(value)->GetIDC() == AsPattern(pattern)->GetIDC() &&
+            PatternChildCount(AsPattern(value)) == PatternChildCount(AsPattern(pattern))) {
+            const size_t saved = generated.size();
+            bool success = true;
+            for(size_t i = 0; i < PatternChildCount(AsPattern(value)) && success; ++i)
+                success = trace(PatternChild(AsPattern(value), i), PatternChild(AsPattern(pattern), i),
+                    childPath(p, i), childPath(q, i));
+            if(success) return true;
+            generated.resize(saved);
+        }
+        std::vector<IDSMatchPath> part;
+        if(!FindMatchPath(value, pattern, p, q, part)) return false;
+        for(auto& record: part) generated.push_back(std::move(record));
+        return true;
+    };
+    trace(actual, wanted, actualPath, wantedPath);
+    auto mapRecord = [&](const IDSMatchPath& record, const std::string& value) {
+        const EnclosurePathMapping* selected = nullptr;
+        std::string selectedPrefix;
+        for(const auto& entry: mapping) {
+            const size_t open = entry.from.rfind('[');
+            const std::string unit = entry.from.substr(0, entry.from.size() - 1) + ":" +
+                std::to_string(std::stoul(entry.from.substr(open + 1)) + 1) + "]";
+            for(const auto& prefix: {entry.from, unit}) {
+                if(value != prefix && value.compare(0, prefix.size() + 1, prefix + "/") != 0 &&
+                    value.compare(0, prefix.size() + 1, prefix + ".") != 0) continue;
+                if(prefix.size() > selectedPrefix.size()) { selected = &entry; selectedPrefix = prefix; }
+            }
+        }
+        if(selected == nullptr) return false;
+        // 优先叶节点映射，不能让整体范围抢先覆盖 L/C/R 的具体来源。
+        for(const auto& target: selected->to) {
+            IDSMatchPath mapped = record;
+            (candidateView ? mapped.path : mapped.queryPath) = target + value.substr(selectedPrefix.size());
+            paths.push_back(std::move(mapped));
+        }
+        return true;
+    };
+    for(const auto& record: generated) {
+        const std::string& value = candidateView ? record.path : record.queryPath;
+        const auto resources = MatchPathResources(value);
+        if(resources.size() > 1) {
+            for(const auto& resource: resources) mapRecord(record, resource);
+            continue;
+        }
+        if(mapRecord(record, value)) continue;
+        // 重组后的一段 HV 范围可能对应原树上不相邻的多个节点，逐项还原。
+        for(const auto& resource: resources) mapRecord(record, resource);
+    }
+}
+
+bool IDSdatabase::MatchFullEnclosureLayout(Pattern* candidate, Pattern* query,
+    std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath) {
+    if(_strictEnclosureMatchForMatch) return false;
+    VariableBindingScope bindings(_variableBindings);
+    auto direction = [&](Pattern* enclosure, Pattern* arrangement, bool inverse) {
+        const IDCtype axis = HVArrangementType(arrangement);
+        if(axis == IDC_UNKNOWN) return false;
+        const EnclosureViewVisitor accept =
+            [&](Pattern* layout, const std::vector<EnclosurePathMapping>& mapping) {
+                Pattern normalized(axis, BorrowPatternIDS(arrangement), arrangement->GetPreferSplitPoint(),
+                    nullptr, {}, 0, arrangement->GetHVOriginRanges());
+                _variableBindings = bindings.GetSaved();
+                // 临时视图不再次触发父层展开，避免把定向推导串成闭包。
+                ScopedBoolean scope(_matchingHVEnclosureView, true);
+                Pattern* actual = inverse ? layout : &normalized;
+                Pattern* wanted = inverse ? &normalized : layout;
+                if(!MatchNormalizedPatterns(actual, wanted)) return false;
+                if(paths != nullptr) TraceEnclosureView(actual, wanted, mapping, inverse, candidatePath, queryPath, *paths);
+                return true;
+            };
+        return inverse ? VisitComponentLayouts(QueryLayoutKind::Full,enclosure,axis,true,candidatePath,accept)
+            : VisitQueryLayouts(QueryLayoutKind::Full,enclosure,axis,queryPath,accept);
+    };
+    if(direction(candidate, query, true)) return bindings.Finish(true);
+    _variableBindings = bindings.GetSaved();
+    return bindings.Finish(direction(query, candidate, false));
+}
+
+bool IDSdatabase::MatchHVEnclosureViews(Pattern* candidate, Pattern* query,
+    std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath) {
+    const IDCtype axis = HVArrangementType(candidate);
+    if(_matchingHVEnclosureView || axis == IDC_UNKNOWN ||
+        HVArrangementType(query) != axis) return false;
+    struct Choice {
+        IDSOwner tree;
+        std::vector<EnclosurePathMapping> mapping;
+    };
+    const size_t count = PatternChildCount(candidate);
+    std::vector<std::vector<Choice>> choices(count);
+    bool hasViews = false;
+    for(size_t index = 0; index < count; ++index) {
+        // 不拆带身份来源的父层范围；未拆范围在组合完成后按新边界重定位。
+        if(std::any_of(candidate->GetHVOriginRanges().begin(), candidate->GetHVOriginRanges().end(),
+               [index](const HVOriginRange& origin) { return origin.first <= index && origin.last > index; }))
+            continue;
+        IDS* child = PatternChild(candidate, index);
+        const auto definitions = IsPattern(child) ? std::vector<IDS*>{child}
+            : IsIdeograph(child) ? FindIDS(*AsIdeograph(child)) : std::vector<IDS*>{};
+        for(size_t definition = 0; definition < definitions.size(); ++definition) {
+            if(!IsPattern(definitions[definition]))
+                continue;
+            Pattern* enclosure = AsPattern(definitions[definition]);
+            const bool vertical = axis == IDC_VERTICAL_ARRANGE &&
+                (enclosure->GetIDC() == IDC_SURROUND_ABOVE || enclosure->GetIDC() == IDC_SURROUND_BELOW);
+            const bool crossAxis = axis == IDC_VERTICAL_ARRANGE
+                ? enclosure->GetIDC() == IDC_SURROUND_LEFT || enclosure->GetIDC() == IDC_SURROUND_RIGHT
+                : enclosure->GetIDC() == IDC_SURROUND_ABOVE || enclosure->GetIDC() == IDC_SURROUND_BELOW;
+            const bool overlay = axis == IDC_VERTICAL_ARRANGE && enclosure->GetIDC() == IDC_OVERLAY;
+            if(enclosure->GetIDC() != IDC_SURROUND_FULL && !IsCornerEnclosure(enclosure->GetIDC()) &&
+                !vertical && !crossAxis && !overlay) continue;
+            std::string source = candidatePath + "/child[" + std::to_string(index) + "]";
+            if(IsIdeograph(child)) source += ".ids[" + std::to_string(definition) + "]";
+            const EnclosureViewVisitor collect = [&](Pattern* layout, const std::vector<EnclosurePathMapping>& mapping) {
+                choices[index].push_back({layout->Clone(), mapping});
+                hasViews = true;
+                return false;
+            };
+            if(overlay)
+                VisitComponentLayouts(QueryLayoutKind::Overlay,enclosure,axis,true,source,collect);
+            else if(crossAxis)
+                VisitComponentLayouts(QueryLayoutKind::ThreeSided,enclosure,axis,true,source,collect);
+            else if(vertical)
+                VisitComponentLayouts(QueryLayoutKind::Vertical,enclosure,axis,true,source,collect);
+            else if(IsCornerEnclosure(enclosure->GetIDC()))
+                VisitComponentLayouts(QueryLayoutKind::Corner,enclosure,axis,true,source,collect);
+            else
+                VisitComponentLayouts(QueryLayoutKind::Full,enclosure,axis,true,source,collect);
+        }
+    }
+    if(!hasViews) return false;
+    VariableBindingScope bindings(_variableBindings);
+    std::vector<IDS*> children;
+    std::vector<HVOriginRange> origins;
+    std::vector<EnclosurePathMapping> mapping;
+    std::vector<size_t> offsets(count + 1);
+    Pattern normalized(axis, BorrowPatternIDS(query), query->GetPreferSplitPoint(),
+        nullptr, {}, 0, query->GetHVOriginRanges());
+    std::function<bool(size_t, bool)> visit = [&](size_t index, bool changed) {
+        offsets[index] = children.size();
+        if(index == count) {
+            if(!changed) return false;
+            auto combinedOrigins = origins;
+            for(auto origin: candidate->GetHVOriginRanges()) {
+                if(origin.first > origin.last || origin.last > count) return false;
+                origin.first = offsets[origin.first];
+                origin.last = offsets[origin.last];
+                combinedOrigins.push_back(std::move(origin));
+            }
+            Pattern view(axis, children, SIZE_MAX, nullptr, {}, 0, std::move(combinedOrigins));
+            _variableBindings = bindings.GetSaved();
+            // 只组合原始子树的视图，不对组合出的临时节点再次展开。
+            ScopedBoolean scope(_matchingHVEnclosureView, true);
+            if(!MatchNormalizedPatterns(&view, &normalized)) return false;
+            if(paths != nullptr) TraceEnclosureView(&view, &normalized, mapping, true, candidatePath, queryPath, *paths);
+            return true;
+        }
+        const size_t childCount = children.size(), originCount = origins.size(), mappingCount = mapping.size();
+        auto restore = [&]() {
+            children.resize(childCount);
+            origins.resize(originCount);
+            mapping.resize(mappingCount);
+        };
+        children.push_back(PatternChild(candidate, index));
+        mapping.push_back({"root/child[" + std::to_string(childCount) + "]",
+            {candidatePath + "/child[" + std::to_string(index) + "]"}});
+        if(visit(index + 1, changed)) return true;
+        restore();
+        for(const auto& choice: choices[index]) {
+            Pattern* layout = AsPattern(choice.tree.get());
+            const auto parts = BorrowPatternIDS(layout);
+            children.insert(children.end(), parts.begin(), parts.end());
+            for(auto origin: layout->GetHVOriginRanges()) {
+                origin.first += childCount;
+                origin.last += childCount;
+                origins.push_back(std::move(origin));
+            }
+            for(auto entry: choice.mapping) {
+                // 生成器的 from 以 root/child[n] 开头；只移动这一层，来源路径不变。
+                const size_t open = entry.from.find('['), close = entry.from.find(']', open);
+                const size_t child = static_cast<size_t>(std::stoul(entry.from.substr(open + 1, close - open - 1)));
+                entry.from = "root/child[" + std::to_string(childCount + child) + "]" + entry.from.substr(close + 1);
+                mapping.push_back(std::move(entry));
+            }
+            if(visit(index + 1, true)) return true;
+            restore();
+        }
+        return false;
+    };
+    return bindings.Finish(visit(0, false));
+}
+
+static bool ExactEnclosureUnitLayout(IDS* left, IDS* right) {
+    if(!IsPattern(left) || !IsPattern(right)) return IDSequal(left, right);
+    Pattern* a = AsPattern(left);
+    Pattern* b = AsPattern(right);
+    const IDCtype axis = HVArrangementType(a);
+    if((axis == IDC_UNKNOWN ? a->GetIDC() != b->GetIDC() : axis != HVArrangementType(b)) ||
+        a->GetOptionalInt() != b->GetOptionalInt() || a->GetOverlapMatrices() != b->GetOverlapMatrices() ||
+        PatternChildCount(a) != PatternChildCount(b)) return false;
+    const auto& ao = a->GetHVOriginRanges();
+    const auto& bo = b->GetHVOriginRanges();
+    if(ao.size() != bo.size()) return false;
+    for(const auto& origin: ao)
+        if(std::none_of(bo.begin(), bo.end(), [&](const HVOriginRange& other) {
+               return origin.glyph == other.glyph && origin.first == other.first && origin.last == other.last;
+           })) return false;
+    for(size_t i = 0; i < PatternChildCount(a); ++i)
+        if(!ExactEnclosureUnitLayout(PatternChild(a, i), PatternChild(b, i))) return false;
+    return true;
+}
+
+bool IDSdatabase::HasEnclosureUnitCode(IDS* unit, uint32_t codepoint) const {
+    if(IsIdeograph(unit)) return AsIdeograph(unit)->inUnicode() && AsIdeograph(unit)->GetIdeo() == codepoint;
+    if(!IsPattern(unit)) return false;
+    const auto variants = _cache_IdeoSuffixLookup.find(Ideograph(codepoint));
+    if(variants == _cache_IdeoSuffixLookup.end()) return false;
+    // 只识别名单中指定字形的精确布局，不借用同 IDS 或 IWDS；忽略非语义的 HV 分隔点。
+    for(const auto& variant: variants->second)
+        for(IDS* definition: FindIDS(Ideograph(codepoint, variant.vs, variant.suffix), false, true))
+            if(ExactEnclosureUnitLayout(unit, definition)) return true;
+    return false;
+}
+
+bool IDSdatabase::IsRepeatEnclosureFrame(IDS* unit) const {
+    IdeographSet visiting;
+    std::function<bool(IDS*)> repeated = [&](IDS* value) {
+        if(IsPattern(value)) {
+            Pattern* pattern = AsPattern(value);
+            if(HVArrangementType(pattern) != IDC_HORIZONAL_ARRANGE || PatternChildCount(pattern) != 2 ||
+                !pattern->GetHVOriginRanges().empty()) return false;
+            IDS* a = PatternChild(pattern, 0);
+            IDS* b = PatternChild(pattern, 1);
+            if(IsIdeograph(a) && IsIdeograph(b)) return AsIdeograph(a)->GetPured() == AsIdeograph(b)->GetPured();
+            return IsPattern(a) && IsPattern(b) && ExactEnclosureUnitLayout(a, b);
+        }
+        if(!IsIdeograph(value)) return false;
+        const Ideograph glyph = *AsIdeograph(value);
+        if(!visiting.insert(glyph).second) return false;
+        const auto raw = _rawIDSDB.find(glyph);
+        bool found = false;
+        if(raw != _rawIDSDB.end())
+            for(const auto& definition: raw->second)
+                if(repeated(definition.get())) { found = true; break; }
+        visiting.erase(glyph);
+        return found;
+    };
+    return repeated(unit);
+}
+
+bool IDSdatabase::VisitVerticalEnclosureLayouts(Pattern* enclosure, bool inverse,
+    const std::string& sourcePath, const EnclosureViewVisitor& visitor) {
+    const bool above = enclosure->GetIDC() == IDC_SURROUND_ABOVE;
+    if((!above && enclosure->GetIDC() != IDC_SURROUND_BELOW) || PatternChildCount(enclosure) != 2 ||
+        !enclosure->GetHVOriginRanges().empty() || (enclosure->GetOptionalInt() != 0 &&
+            (inverse || enclosure->GetOptionalInt() != IDS_ANY_SURROUND_POSITION))) return false;
+    IDS* wrapper = PatternChild(enclosure, 0);
+    IDS* content = PatternChild(enclosure, 1);
+    const auto definitions = IsPattern(wrapper) ? std::vector<IDS*>{wrapper}
+        : IsIdeograph(wrapper) ? FindIDS(*AsIdeograph(wrapper)) : std::vector<IDS*>{};
+    const auto childPath = [](const std::string& base, size_t i) { return base + "/child[" + std::to_string(i) + "]"; };
+    struct Horizontal {
+        IDSOwner owner;
+        Pattern* tree;
+        std::string path;
+    };
+    struct Plan {
+        size_t split;
+        IDSOwner a, b;
+        std::vector<HVOriginRange> ao, bo;
+        std::vector<Horizontal> horizontal;
+        bool special = false;
+    };
+    for(size_t definition = 0; definition < definitions.size(); ++definition) {
+        if(!IsPattern(definitions[definition])) continue;
+        Pattern* inner = AsPattern(definitions[definition]);
+        const size_t count = PatternChildCount(inner);
+        if(HVArrangementType(inner) != IDC_VERTICAL_ARRANGE || count < 2) continue;
+        IDSOwner own = UnwrapOwnEnclosureOrigin(wrapper, inner, IDC_VERTICAL_ARRANGE);
+        if(own != nullptr) inner = AsPattern(own.get());
+        std::string base = sourcePath + "/child[0]";
+        if(IsIdeograph(wrapper)) base += ".ids[" + std::to_string(definition) + "]";
+        const auto span = [&](size_t first, size_t last) {
+            return last - first == 1 ? childPath(base, first)
+                : base + "/child[" + std::to_string(first) + ":" + std::to_string(last) + "]";
+        };
+        std::vector<Plan> plans;
+        bool hasSpecial = false;
+        for(size_t split = 1; split < count; ++split) {
+            Plan plan;
+            plan.split = split;
+            bool crosses = false;
+            for(auto origin: inner->GetHVOriginRanges()) {
+                if(origin.first < split && origin.last > split) { crosses = true; break; }
+                if(origin.last <= split) plan.ao.push_back(std::move(origin));
+                else { origin.first -= split; origin.last -= split; plan.bo.push_back(std::move(origin)); }
+            }
+            if(crosses) continue;
+            const auto group = [&](size_t first, size_t last, const std::vector<HVOriginRange>& origins) -> IDSOwner {
+                if(last - first == 1) {
+                    IDS* node = PatternChild(inner, first);
+                    for(const auto& origin: origins)
+                        if(!IsIdeograph(node) || origin.glyph != node->toString()) return {};
+                    return node->Clone();
+                }
+                std::vector<IDS*> children;
+                for(size_t i = first; i < last; ++i) children.push_back(PatternChild(inner, i));
+                return IDSOwner(new Pattern(IDC_VERTICAL_ARRANGE, children, SIZE_MAX, nullptr, {}, 0, origins));
+            };
+            plan.a = group(0, split, plan.ao);
+            plan.b = group(split, count, plan.bo);
+            if(!plan.a || !plan.b) continue;
+            if(above) {
+                IDS* b = plan.b.get();
+                const auto horizontal = IsPattern(b) ? std::vector<IDS*>{b}
+                    : IsIdeograph(b) && _rawIDSDB.count(*AsIdeograph(b)) ? FindIDS(*AsIdeograph(b)) : std::vector<IDS*>{};
+                for(size_t h = 0; h < horizontal.size(); ++h) {
+                    if(!IsPattern(horizontal[h])) continue;
+                    Pattern* parts = AsPattern(horizontal[h]);
+                    const size_t width = PatternChildCount(parts);
+                    if(HVArrangementType(parts) != IDC_HORIZONAL_ARRANGE || width < 2) continue;
+                    IDSOwner ownHorizontal = UnwrapOwnEnclosureOrigin(b, parts, IDC_HORIZONAL_ARRANGE);
+                    if(ownHorizontal) parts = AsPattern(ownHorizontal.get());
+                    IDS* l = PatternChild(parts, 0);
+                    IDS* r = PatternChild(parts, width - 1);
+                    const bool month = HasEnclosureUnitCode(plan.a.get(), 0x5402) && IsIdeograph(l) &&
+                        (AsIdeograph(l)->GetIdeo() == 0x6708 || AsIdeograph(l)->GetIdeo() == 0x2EBC);
+                    const bool strokes = width == 2 && IsIdeograph(l) && IsIdeograph(r) &&
+                        AsIdeograph(l)->GetIdeo() == 0x4E3F &&
+                        (AsIdeograph(r)->GetIdeo() == 0x4E28 || AsIdeograph(r)->GetIdeo() == 0x2E83);
+                    if(!month && !strokes) continue;
+                    if(std::any_of(parts->GetHVOriginRanges().begin(), parts->GetHVOriginRanges().end(),
+                           [](const HVOriginRange& origin) { return origin.first < 1 && origin.last > 1; })) continue;
+                    std::string path = span(split, count);
+                    if(IsIdeograph(b)) path += ".ids[" + std::to_string(h) + "]";
+                    plan.horizontal.push_back({std::move(ownHorizontal), parts, path});
+                }
+                plan.special = !plan.horizontal.empty();
+            } else {
+                plan.special = IsRepeatEnclosureFrame(plan.a.get());
+                for(uint32_t cp: {0x5317U, 0x28E85U, 0x26951U, 0x884CU})
+                    plan.special = plan.special || HasEnclosureUnitCode(plan.a.get(), cp);
+            }
+            hasSpecial = hasSpecial || plan.special;
+            plans.push_back(std::move(plan));
+        }
+        // 正向优先保留右式的显式层级，避免先选中需要再次组合的较短前缀。
+        if(!inverse && above) std::reverse(plans.begin(), plans.end());
+        for(auto& plan: plans) {
+            // 以原始外框定义为单位选择特例，不能换一个 HV 切口回退到旧分支。
+            if(inverse && hasSpecial && !plan.special) continue;
+            auto emit = [&](bool special) {
+                const size_t split = plan.split;
+                const size_t nestedIndex = above ? split : 0;
+                const std::string prefix = childPath("root", nestedIndex);
+                const auto publish = [&](Pattern* nested, std::vector<EnclosurePathMapping> mapping) {
+                    std::vector<IDS*> children;
+                    std::vector<HVOriginRange> origins = above ? plan.ao : plan.bo;
+                    if(!above) {
+                        children.push_back(nested);
+                        for(auto& origin: origins) { ++origin.first; ++origin.last; }
+                    }
+                    for(size_t i = above ? 0 : split; i < (above ? split : count); ++i) {
+                        mapping.push_back({childPath("root", children.size()), {childPath(base, i)}});
+                        children.push_back(PatternChild(inner, i));
+                    }
+                    if(above) children.push_back(nested);
+                    Pattern view(IDC_VERTICAL_ARRANGE, children, SIZE_MAX, nullptr, {}, 0, std::move(origins));
+                    return visitor(&view, mapping);
+                };
+                if(special && above) {
+                    for(const auto& horizontal: plan.horizontal) {
+                        std::vector<std::pair<IDS*, std::string>> contents = {{content, sourcePath + "/child[1]"}};
+                        if(IsIdeograph(content)) {
+                            const auto alternatives = FindIDS(*AsIdeograph(content));
+                            for(size_t i = 0; i < alternatives.size(); ++i)
+                                if(IsPattern(alternatives[i]) && HVArrangementType(AsPattern(alternatives[i])) == IDC_HORIZONAL_ARRANGE)
+                                    contents.push_back({alternatives[i], sourcePath + "/child[1].ids[" + std::to_string(i) + "]"});
+                        }
+                        for(const auto& middle: contents) {
+                            std::vector<IDS*> children = {PatternChild(horizontal.tree, 0)};
+                            std::vector<EnclosurePathMapping> mapping = {
+                                {prefix + "/child[0]", {horizontal.path + "/child[0]"}}};
+                            std::vector<HVOriginRange> middleOrigins;
+                            if(IsPattern(middle.first) && HVArrangementType(AsPattern(middle.first)) == IDC_HORIZONAL_ARRANGE) {
+                                Pattern* flattened = AsPattern(middle.first);
+                                for(size_t i = 0; i < PatternChildCount(flattened); ++i) {
+                                    mapping.push_back({childPath(prefix, children.size()), {childPath(middle.second, i)}});
+                                    children.push_back(PatternChild(flattened, i));
+                                }
+                                for(auto origin: flattened->GetHVOriginRanges()) {
+                                    ++origin.first; ++origin.last;
+                                    middleOrigins.push_back(std::move(origin));
+                                }
+                            } else {
+                                children.push_back(middle.first);
+                                mapping.push_back({prefix + "/child[1]", {middle.second}});
+                            }
+                            const size_t inserted = children.size() - 1;
+                            for(size_t i = 1; i < PatternChildCount(horizontal.tree); ++i) {
+                                mapping.push_back({childPath(prefix, children.size()), {childPath(horizontal.path, i)}});
+                                children.push_back(PatternChild(horizontal.tree, i));
+                            }
+                            mapping.push_back({prefix, {span(split, count), middle.second}});
+                            auto origins = horizontal.tree->GetHVOriginRanges();
+                            for(auto& origin: origins) if(origin.first >= 1) { origin.first += inserted; origin.last += inserted; }
+                            origins.insert(origins.end(), middleOrigins.begin(), middleOrigins.end());
+                            Pattern nested(IDC_HORIZONAL_ARRANGE, children, SIZE_MAX, nullptr, {}, 0, std::move(origins));
+                            if(publish(&nested, std::move(mapping))) return true;
+                        }
+                    }
+                    return false;
+                }
+                IDS* kept = above ? plan.b.get() : plan.a.get();
+                const size_t first = above ? split : 0, last = above ? count : split;
+                std::vector<EnclosurePathMapping> mapping;
+                if(last - first > 1)
+                    for(size_t i = first; i < last; ++i)
+                        mapping.push_back({childPath(prefix + "/child[0]", i - first), {childPath(base, i)}});
+                mapping.push_back({prefix + "/child[0]", {span(first, last)}});
+                mapping.push_back({prefix + "/child[1]", {sourcePath + "/child[1]"}});
+                mapping.push_back({prefix, {span(first, last), sourcePath + "/child[1]"}});
+                Pattern nested(special ? IDC_SURROUND_FULL : enclosure->GetIDC(), {kept, content});
+                return publish(&nested, std::move(mapping));
+            };
+            if(inverse) {
+                if(emit(hasSpecial)) return true;
+            } else {
+                // 显式旧右式仍可正向组合；新右式需满足同一特例条件。
+                if(emit(false) || (plan.special && emit(true))) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool IDSdatabase::MatchVerticalEnclosureLayout(Pattern* candidate, Pattern* query,
+    std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath) {
+    VariableBindingScope bindings(_variableBindings);
+    const auto direction = [&](Pattern* enclosure, Pattern* arrangement, bool inverse) {
+        if(HVArrangementType(arrangement) != IDC_VERTICAL_ARRANGE) return false;
+        const EnclosureViewVisitor accept =
+            [&](Pattern* view, const std::vector<EnclosurePathMapping>& mapping) {
+                Pattern normalized(IDC_VERTICAL_ARRANGE, BorrowPatternIDS(arrangement), SIZE_MAX, nullptr, {}, 0,
+                    arrangement->GetHVOriginRanges());
+                _variableBindings = bindings.GetSaved();
+                ScopedBoolean scope(_matchingHVEnclosureView, true);
+                Pattern* actual = inverse ? view : &normalized;
+                Pattern* wanted = inverse ? &normalized : view;
+                if(!MatchNormalizedPatterns(actual, wanted)) return false;
+                if(paths != nullptr) {
+                    const size_t saved = paths->size();
+                    TraceEnclosureView(actual, wanted, mapping, inverse, candidatePath, queryPath, *paths);
+                    if(paths->size() == saved) return false;
+                }
+                return true;
+            };
+        return inverse ? VisitComponentLayouts(QueryLayoutKind::Vertical,enclosure,IDC_VERTICAL_ARRANGE,true,candidatePath,accept)
+            : VisitQueryLayouts(QueryLayoutKind::Vertical,enclosure,IDC_VERTICAL_ARRANGE,queryPath,accept);
+    };
+    if(direction(candidate, query, true)) return bindings.Finish(true);
+    _variableBindings = bindings.GetSaved();
+    return bindings.Finish(direction(query, candidate, false));
+}
+
+bool IDSdatabase::MatchVerticalEnclosurePromotion(Pattern* candidate, Pattern* query,
+    std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath) {
+    const bool above = query->GetIDC() == IDC_SURROUND_ABOVE;
+    const size_t count = PatternChildCount(candidate);
+    if((!above && query->GetIDC() != IDC_SURROUND_BELOW) || HVArrangementType(candidate) != IDC_VERTICAL_ARRANGE ||
+        count < 2 || PatternChildCount(query) != 2 || !query->GetHVOriginRanges().empty() ||
+        (query->GetOptionalInt() != 0 && query->GetOptionalInt() != IDS_ANY_SURROUND_POSITION)) return false;
+    const size_t boundary = above ? count - 1 : 0;
+    for(const auto& origin: candidate->GetHVOriginRanges())
+        if(origin.first <= boundary && origin.last > boundary) return false;
+    const auto childPath = [](const std::string& base, size_t i) { return base + "/child[" + std::to_string(i) + "]"; };
+    IDS* node = PatternChild(candidate, boundary);
+    const auto definitions = IsPattern(node) ? std::vector<IDS*>{node}
+        : IsIdeograph(node) ? FindIDS(*AsIdeograph(node)) : std::vector<IDS*>{};
+    VariableBindingScope bindings(_variableBindings);
+    for(size_t definition = 0; definition < definitions.size(); ++definition) {
+        if(!IsPattern(definitions[definition])) continue;
+        Pattern* inner = AsPattern(definitions[definition]);
+        const size_t width = PatternChildCount(inner);
+        if(inner->GetOptionalInt() != 0 || !inner->GetHVOriginRanges().empty() ||
+            (above ? HVArrangementType(inner) != IDC_HORIZONAL_ARRANGE || width < 3
+                   : inner->GetIDC() != IDC_SURROUND_FULL || width != 2)) continue;
+        std::string base = childPath(candidatePath, boundary);
+        if(IsIdeograph(node)) base += ".ids[" + std::to_string(definition) + "]";
+        std::vector<IDS*> wrapperChildren;
+        std::vector<EnclosurePathMapping> mapping;
+        IDSOwner side, contentOwner;
+        IDS* content = nullptr;
+        if(above) {
+            std::vector<IDS*> aChildren;
+            for(size_t i = 0; i < boundary; ++i) aChildren.push_back(PatternChild(candidate, i));
+            IDSOwner aOwner;
+            IDS* a = aChildren.front();
+            if(aChildren.size() > 1) {
+                aOwner.reset(new Pattern(IDC_VERTICAL_ARRANGE, aChildren, SIZE_MAX, nullptr, {}, 0,
+                    candidate->GetHVOriginRanges()));
+                a = aOwner.get();
+            }
+            IDS* l = PatternChild(inner, 0);
+            IDS* r = PatternChild(inner, width - 1);
+            const bool month = HasEnclosureUnitCode(a, 0x5402) && IsIdeograph(l) &&
+                (AsIdeograph(l)->GetIdeo() == 0x6708 || AsIdeograph(l)->GetIdeo() == 0x2EBC);
+            const bool strokes = IsIdeograph(l) && IsIdeograph(r) && AsIdeograph(l)->GetIdeo() == 0x4E3F &&
+                (AsIdeograph(r)->GetIdeo() == 0x4E28 || AsIdeograph(r)->GetIdeo() == 0x2E83);
+            if(!month && !strokes) continue;
+            side.reset(new Pattern(IDC_HORIZONAL_ARRANGE, {l, r}));
+            std::vector<IDS*> cChildren;
+            for(size_t i = 1; i + 1 < width; ++i) cChildren.push_back(PatternChild(inner, i));
+            content = cChildren.front();
+            if(cChildren.size() > 1) {
+                contentOwner.reset(new Pattern(IDC_HORIZONAL_ARRANGE, cChildren));
+                content = contentOwner.get();
+                for(size_t i = 1; i + 1 < width; ++i)
+                    mapping.push_back({childPath("root/child[1]", i - 1), {childPath(base, i)}});
+            }
+            mapping.push_back({"root/child[1]", {width == 3 ? childPath(base, 1)
+                : base + "/child[1:" + std::to_string(width - 1) + "]"}});
+            for(size_t i = 0; i < boundary; ++i) {
+                mapping.push_back({childPath("root/child[0]", i), {childPath(candidatePath, i)}});
+                wrapperChildren.push_back(PatternChild(candidate, i));
+            }
+            const std::string b = childPath("root/child[0]", wrapperChildren.size());
+            mapping.push_back({b + "/child[0]", {childPath(base, 0)}});
+            mapping.push_back({b + "/child[1]", {childPath(base, width - 1)}});
+            mapping.push_back({b, {childPath(base, 0), childPath(base, width - 1)}});
+            wrapperChildren.push_back(side.get());
+        } else {
+            IDS* a = PatternChild(inner, 0);
+            bool special = IsRepeatEnclosureFrame(a);
+            for(uint32_t cp: {0x5317U, 0x28E85U, 0x26951U, 0x884CU}) special = special || HasEnclosureUnitCode(a, cp);
+            if(!special) continue;
+            wrapperChildren.push_back(a);
+            mapping.push_back({"root/child[0]/child[0]", {base + "/child[0]"}});
+            for(size_t i = 1; i < count; ++i) {
+                wrapperChildren.push_back(PatternChild(candidate, i));
+                mapping.push_back({childPath("root/child[0]", i), {childPath(candidatePath, i)}});
+            }
+            content = PatternChild(inner, 1);
+            mapping.push_back({"root/child[1]", {base + "/child[1]"}});
+        }
+        std::vector<std::string> wrapperPaths;
+        for(const auto& part: mapping)
+            if(part.from.rfind("root/child[0]", 0) == 0)
+                wrapperPaths.insert(wrapperPaths.end(), part.to.begin(), part.to.end());
+        mapping.push_back({"root/child[0]", std::move(wrapperPaths)});
+        Pattern wrapper(IDC_VERTICAL_ARRANGE, wrapperChildren, SIZE_MAX, nullptr, {}, 0, candidate->GetHVOriginRanges());
+        Pattern promoted(query->GetIDC(), {&wrapper, content});
+        _variableBindings = bindings.GetSaved();
+        ScopedBoolean scope(_matchingHVEnclosureView, true);
+        if(!MatchNormalizedPatterns(&promoted, query)) continue;
+        if(paths != nullptr) TraceEnclosureView(&promoted, query, mapping, true, candidatePath, queryPath, *paths);
+        return bindings.Finish(true);
+    }
+    return false;
+}
+
+bool IDSdatabase::VisitCornerEnclosureLayouts(Pattern* enclosure, IDCtype axis, bool inverse,
+    const std::string& sourcePath, const EnclosureViewVisitor& visitor) {
+    const IDCtype surround = enclosure->GetIDC();
+    const int edge = ReassociatedEnclosureEdge(surround, axis);
+    if(!IsCornerEnclosure(surround) || edge == 0 || PatternChildCount(enclosure) != 2 ||
+        !enclosure->GetHVOriginRanges().empty() ||
+        (enclosure->GetOptionalInt() != 0 &&
+            (inverse || enclosure->GetOptionalInt() != IDS_ANY_SURROUND_POSITION))) return false;
+    const bool peelFirst = edge > 0;
+    const IDCtype otherAxis = axis == IDC_HORIZONAL_ARRANGE ? IDC_VERTICAL_ARRANGE : IDC_HORIZONAL_ARRANGE;
+    const bool remainingFirst = ReassociatedEnclosureEdge(surround, otherAxis) > 0;
+    IDS* wrapper = PatternChild(enclosure, 0);
+    IDS* enclosed = PatternChild(enclosure, 1);
+    const auto expansions = IsPattern(wrapper) ? std::vector<IDS*>{wrapper}
+        : IsIdeograph(wrapper) ? FindIDS(*AsIdeograph(wrapper)) : std::vector<IDS*>{};
+    const auto childPath = [](const std::string& base, size_t index) {
+        return base + "/child[" + std::to_string(index) + "]";
+    };
+    const std::string overlayBase = "__overlay_wrapper__";
+    const auto visitSplit = [&](Pattern* inner, const std::string& innerPath,
+                               const std::vector<EnclosurePathMapping>* overlayMapping) {
+        const size_t count = PatternChildCount(inner);
+        if(HVArrangementType(inner) != axis || count < 2) return false;
+        for(size_t split = 1; split < count; ++split) {
+            const size_t first = peelFirst ? split : 0, last = peelFirst ? count : split;
+            const size_t edgeFirst = peelFirst ? 0 : split, edgeLast = peelFirst ? split : count;
+            std::vector<HVOriginRange> remainderOrigins, edgeOrigins;
+            bool crosses = false;
+            for(auto origin: inner->GetHVOriginRanges()) {
+                if(origin.first < split && origin.last > split) { crosses = true; break; }
+                if(origin.first >= first && origin.last <= last) {
+                    origin.first -= first;
+                    origin.last -= first;
+                    remainderOrigins.push_back(std::move(origin));
+                } else {
+                    origin.first = origin.first - edgeFirst + (peelFirst ? 0 : 1);
+                    origin.last = origin.last - edgeFirst + (peelFirst ? 0 : 1);
+                    edgeOrigins.push_back(std::move(origin));
+                }
+            }
+            if(crosses) continue;
+            IDSOwner remainderOwner;
+            IDS* remainder = PatternChild(inner, first);
+            if(last - first == 1) {
+                if(std::any_of(remainderOrigins.begin(), remainderOrigins.end(), [&](const HVOriginRange& origin) {
+                       return !IsIdeograph(remainder) || origin.glyph != remainder->toString();
+                   })) continue;
+            } else {
+                std::vector<IDS*> parts;
+                for(size_t i = first; i < last; ++i) parts.push_back(PatternChild(inner, i));
+                remainderOwner.reset(new Pattern(axis, parts, SIZE_MAX, nullptr, {}, 0, remainderOrigins));
+                remainder = remainderOwner.get();
+            }
+            const auto evidence = _cache_EnclosureComponents.find(surround);
+            const bool hasInstance = evidence != _cache_EnclosureComponents.end() &&
+                evidence->second.count(remainder->toString()) != 0;
+            const std::string remainderPath = last - first == 1 ? childPath(innerPath, first)
+                : innerPath + "/child[" + std::to_string(first) + ":" + std::to_string(last) + "]";
+            auto emit = [&](bool nestedEnclosure) {
+                if(!nestedEnclosure && _strictEnclosureMatchForMatch) return false;
+                std::vector<std::pair<IDS*, std::string>> contents = {{enclosed, sourcePath + "/child[1]"}};
+                if(!nestedEnclosure && IsIdeograph(enclosed)) {
+                    const auto definitions = FindIDS(*AsIdeograph(enclosed));
+                    for(size_t i = 0; i < definitions.size(); ++i)
+                        if(IsPattern(definitions[i]) && HVArrangementType(AsPattern(definitions[i])) == otherAxis)
+                            contents.push_back({definitions[i], sourcePath + "/child[1].ids[" + std::to_string(i) + "]"});
+                }
+                for(const auto& content: contents) {
+                    std::vector<IDS*> children, nestedChildren;
+                    std::vector<EnclosurePathMapping> mapping;
+                    std::vector<HVOriginRange> nestedOrigins;
+                    const size_t nestedIndex = peelFirst ? edgeLast - edgeFirst : 0;
+                    const std::string prefix = childPath("root", nestedIndex);
+                    const bool remainderFirst = nestedEnclosure || remainingFirst;
+                    auto appendNested = [&](IDS* value, const std::string& original, bool isRemainder) {
+                        const size_t index = nestedChildren.size();
+                        if(!nestedEnclosure && IsPattern(value) && HVArrangementType(AsPattern(value)) == otherAxis) {
+                            Pattern* flattened = AsPattern(value);
+                            for(size_t i = 0; i < PatternChildCount(flattened); ++i) {
+                                mapping.push_back({childPath(prefix, nestedChildren.size()), {childPath(original, i)}});
+                                nestedChildren.push_back(PatternChild(flattened, i));
+                            }
+                            for(auto origin: flattened->GetHVOriginRanges()) {
+                                origin.first += index;
+                                origin.last += index;
+                                nestedOrigins.push_back(std::move(origin));
+                            }
+                        } else {
+                            const std::string path = childPath(prefix, index);
+                            if(isRemainder && last - first > 1)
+                                for(size_t i = first; i < last; ++i)
+                                    mapping.push_back({childPath(path, i - first), {childPath(innerPath, i)}});
+                            mapping.push_back({path, {original}});
+                            nestedChildren.push_back(value);
+                        }
+                    };
+                    if(remainderFirst) appendNested(remainder, remainderPath, true);
+                    appendNested(content.first, content.second, false);
+                    if(!remainderFirst) appendNested(remainder, remainderPath, true);
+                    Pattern nested(nestedEnclosure ? surround : otherAxis, nestedChildren,
+                        SIZE_MAX, nullptr, {}, 0, std::move(nestedOrigins));
+                    mapping.push_back({prefix, {remainderPath, content.second}});
+                    if(!peelFirst) children.push_back(&nested);
+                    for(size_t i = edgeFirst; i < edgeLast; ++i) {
+                        mapping.push_back({childPath("root", children.size()), {childPath(innerPath, i)}});
+                        children.push_back(PatternChild(inner, i));
+                    }
+                    if(peelFirst) children.push_back(&nested);
+                    Pattern layout(axis, children, SIZE_MAX, nullptr, {}, 0, edgeOrigins);
+                    if(overlayMapping != nullptr) {
+                        // 包围视图先指向派生 HV 节点，再还原到交叠式的真实节点；临时路径不能公开。
+                        for(auto& entry: mapping) {
+                            std::vector<std::string> targets;
+                            for(const std::string& target: entry.to) {
+                                if(target.compare(0,overlayBase.size(),overlayBase) != 0) {
+                                    targets.push_back(target);
+                                    continue;
+                                }
+                                const std::string virtualPath = "root"+target.substr(overlayBase.size());
+                                const auto resources = MatchPathResources(virtualPath);
+                                if(resources.empty()) return false;
+                                for(const auto& resource: resources) {
+                                    const EnclosurePathMapping* selected = nullptr;
+                                    std::string selectedPrefix;
+                                    for(const auto& origin: *overlayMapping) {
+                                        const size_t open = origin.from.rfind('[');
+                                        const std::string unit = origin.from.substr(0,origin.from.size()-1)+":"+
+                                            std::to_string(std::stoul(origin.from.substr(open+1))+1)+"]";
+                                        for(const auto& prefix: {origin.from,unit})
+                                            if(resource == prefix || resource.compare(0,prefix.size()+1,prefix+"/") == 0 ||
+                                                resource.compare(0,prefix.size()+1,prefix+".") == 0)
+                                                if(prefix.size() > selectedPrefix.size()) {
+                                                    selected = &origin;
+                                                    selectedPrefix = prefix;
+                                                }
+                                    }
+                                    if(selected == nullptr) return false;
+                                    for(const auto& original: selected->to) {
+                                        const std::string resolved = original+resource.substr(selectedPrefix.size());
+                                        if(std::find(targets.begin(),targets.end(),resolved) == targets.end())
+                                            targets.push_back(resolved);
+                                    }
+                                }
+                            }
+                            entry.to = std::move(targets);
+                        }
+                    }
+                    if(visitor(&layout, mapping)) return true;
+                }
+                return false;
+            };
+            // 正向保留显式包围组合与普通布局组合；逆向只采用候选实际部件对应的一支。
+            if(inverse) {
+                if(emit(hasInstance)) return true;
+            } else {
+                if(emit(true) || emit(false)) return true;
             }
         }
         return false;
     };
-
-    if(trySource(candidate, query, true)) return bindings.Finish(true);
-    _variableBindings = bindings.GetSaved();
-    return bindings.Finish(trySource(query, candidate, false));
+    for(size_t definition = 0; definition < expansions.size(); ++definition) {
+        if(!IsPattern(expansions[definition])) continue;
+        Pattern* inner = AsPattern(expansions[definition]);
+        std::string innerPath = sourcePath + "/child[0]";
+        if(IsIdeograph(wrapper)) innerPath += ".ids[" + std::to_string(definition) + "]";
+        if(HVArrangementType(inner) == axis) {
+            IDSOwner namedWrapper = UnwrapOwnEnclosureOrigin(wrapper,inner,axis);
+            if(namedWrapper != nullptr) inner = AsPattern(namedWrapper.get());
+            if(visitSplit(inner,innerPath,nullptr)) return true;
+        } else if(axis == IDC_VERTICAL_ARRANGE && inner->GetIDC() == IDC_OVERLAY) {
+            // 例如牙的𡕒g先由交叠取得上下视图，再沿原有包围分支拆分；后缀及模式限制不变。
+            if(VisitOverlayLayouts(inner,innerPath,
+                   [&](Pattern* view, const std::vector<EnclosurePathMapping>& mapping) {
+                       return visitSplit(view,overlayBase,&mapping);
+                   })) return true;
+        }
+    }
+    return false;
 }
 
-bool IDSdatabase::MatchApproximateEnclosureLayout(Pattern* candidate, Pattern* query) {
-    // 角包围的组合部件可解释成普通的转角布局，如 ⿸⿰ABC ≈ ⿰A⿱BC。
-    // 每次只变换当前节点，不生成包围规则的递归闭包。
-    auto isCorner = [](IDCtype idc) {
-        return idc == IDC_SURROUND_UPPERLEFT || idc == IDC_SURROUND_UPPERRIGHT ||
-            idc == IDC_SURROUND_LOWERLEFT || idc == IDC_SURROUND_LOWERRIGHT;
-    };
-    const bool candidateCorner = isCorner(candidate->GetIDC());
-    const bool queryCorner = isCorner(query->GetIDC());
-    if((!candidateCorner && !queryCorner) ||
-        (!candidateCorner && HVArrangementType(candidate) == IDC_UNKNOWN) ||
-        (!queryCorner && HVArrangementType(query) == IDC_UNKNOWN)) return false;
-    auto layoutsFor = [&](Pattern* source, bool querySide) {
-        IDSOwnerList layouts;
-        const IDCtype surround = source->GetIDC();
-        if(!isCorner(surround) ||
-            PatternChildCount(source) != 2 || !source->GetHVOriginRanges().empty() ||
-            (source->GetOptionalInt() != 0 &&
-                (!querySide || source->GetOptionalInt() != IDS_ANY_SURROUND_POSITION)))
-            return layouts;
-
-        IDS* wrapper = PatternChild(source, 0);
-        const std::vector<IDS*> expansions = IsPattern(wrapper) ? std::vector<IDS*>{wrapper}
-            : IsIdeograph(wrapper) ? FindIDS(*AsIdeograph(wrapper)) : std::vector<IDS*>{};
-        for(IDS* expansion: expansions) {
-            if(!IsPattern(expansion)) continue;
-            Pattern* inner = AsPattern(expansion);
-            const IDCtype axis = HVArrangementType(inner);
-            if(axis != IDC_HORIZONAL_ARRANGE && axis != IDC_VERTICAL_ARRANGE) continue;
-            const size_t count = PatternChildCount(inner);
-            const bool peelFirst = ReassociatedEnclosureEdge(surround, axis) > 0;
-            const IDCtype otherAxis = axis == IDC_HORIZONAL_ARRANGE
-                ? IDC_VERTICAL_ARRANGE : IDC_HORIZONAL_ARRANGE;
-            const bool remainingFirst = ReassociatedEnclosureEdge(surround, otherAxis) > 0;
-            for(size_t split = 1; split < count; ++split) {
-                const size_t first = peelFirst ? split : 0;
-                const size_t last = peelFirst ? count : split;
-                const size_t edgeFirst = peelFirst ? 0 : split;
-                const size_t edgeLast = peelFirst ? split : count;
-                std::vector<HVOriginRange> remainderOrigins, edgeOrigins;
-                bool crossesOrigin = false;
-                for(const HVOriginRange& origin: inner->GetHVOriginRanges()) {
-                    if(origin.first < split && origin.last > split) {
-                        crossesOrigin = true;
-                        break;
-                    }
-                    HVOriginRange rebased = origin;
-                    if(origin.first >= first && origin.last <= last) {
-                        rebased.first -= first;
-                        rebased.last -= first;
-                        remainderOrigins.push_back(std::move(rebased));
-                    } else {
-                        rebased.first = origin.first - edgeFirst + (peelFirst ? 0 : 1);
-                        rebased.last = origin.last - edgeFirst + (peelFirst ? 0 : 1);
-                        edgeOrigins.push_back(std::move(rebased));
-                    }
-                }
-                if(crossesOrigin || (last - first == 1 && !remainderOrigins.empty())) continue;
-                IDSOwner remainderOwner;
-                IDS* remainder = PatternChild(inner, first);
-                if(last - first > 1) {
-                    std::vector<IDS*> remaining;
-                    for(size_t index = first; index < last; ++index)
-                        remaining.push_back(PatternChild(inner, index));
-                    remainderOwner.reset(new Pattern(axis, remaining, SIZE_MAX, nullptr, {}, 0,
-                        std::move(remainderOrigins)));
-                    remainder = remainderOwner.get();
-                }
-                IDS* enclosed = PatternChild(source, 1);
-                Pattern corner(otherAxis, remainingFirst ? std::vector<IDS*>{remainder, enclosed}
-                                                        : std::vector<IDS*>{enclosed, remainder});
-                std::vector<IDS*> children;
-                if(!peelFirst) children.push_back(&corner);
-                for(size_t index = edgeFirst; index < edgeLast; ++index)
-                    children.push_back(PatternChild(inner, index));
-                if(peelFirst) children.push_back(&corner);
-                layouts.push_back(IDSOwner(new Pattern(axis, children, SIZE_MAX, nullptr, {}, 0,
-                    std::move(edgeOrigins))));
-            }
-        }
-        return layouts;
-    };
+bool IDSdatabase::MatchCornerEnclosureLayout(Pattern* candidate, Pattern* query,
+    std::vector<IDSMatchPath>* paths, const std::string& candidatePath, const std::string& queryPath) {
     VariableBindingScope bindings(_variableBindings);
-    auto tryMatch = [&](Pattern* actual, Pattern* wanted) {
-        const IDCtype axis = HVArrangementType(actual);
-        if((axis != IDC_HORIZONAL_ARRANGE && axis != IDC_VERTICAL_ARRANGE) ||
-            HVArrangementType(wanted) != axis) return false;
-        _variableBindings = bindings.GetSaved();
-        Pattern normalizedActual(axis, BorrowPatternIDS(actual), actual->GetPreferSplitPoint(), nullptr, {}, 0,
-            actual->GetHVOriginRanges());
-        Pattern normalizedWanted(axis, BorrowPatternIDS(wanted), wanted->GetPreferSplitPoint(), nullptr, {}, 0,
-            wanted->GetHVOriginRanges());
-        return MatchNormalizedPatterns(&normalizedActual, &normalizedWanted);
+    auto direction = [&](Pattern* enclosure, Pattern* arrangement, bool inverse) {
+        const IDCtype axis = HVArrangementType(arrangement);
+        if(axis == IDC_UNKNOWN) return false;
+        const EnclosureViewVisitor accept =
+            [&](Pattern* layout, const std::vector<EnclosurePathMapping>& mapping) {
+                Pattern normalized(axis, BorrowPatternIDS(arrangement), arrangement->GetPreferSplitPoint(),
+                    nullptr, {}, 0, arrangement->GetHVOriginRanges());
+                _variableBindings = bindings.GetSaved();
+                ScopedBoolean scope(_matchingHVEnclosureView, true);
+                Pattern* actual = inverse ? layout : &normalized;
+                Pattern* wanted = inverse ? &normalized : layout;
+                if(!MatchNormalizedPatterns(actual, wanted)) return false;
+                if(paths != nullptr) TraceEnclosureView(actual, wanted, mapping, inverse, candidatePath, queryPath, *paths);
+                return true;
+            };
+        return inverse ? VisitComponentLayouts(QueryLayoutKind::Corner,enclosure,axis,true,candidatePath,accept)
+            : VisitQueryLayouts(QueryLayoutKind::Corner,enclosure,axis,queryPath,accept);
     };
-    const IDSOwnerList queryLayouts = layoutsFor(query, true);
-    for(const auto& layout: queryLayouts)
-        if(tryMatch(candidate, AsPattern(layout.get()))) return bindings.Finish(true);
-    const IDSOwnerList candidateLayouts = layoutsFor(candidate, false);
-    for(const auto& layout: candidateLayouts)
-        if(tryMatch(AsPattern(layout.get()), query)) return bindings.Finish(true);
-    for(const auto& actual: candidateLayouts)
-        for(const auto& wanted: queryLayouts)
-            if(tryMatch(AsPattern(actual.get()), AsPattern(wanted.get()))) return bindings.Finish(true);
-    return false;
+    if(direction(candidate, query, true)) return bindings.Finish(true);
+    _variableBindings = bindings.GetSaved();
+    return bindings.Finish(direction(query, candidate, false));
 }
 
 const IDCtype surroundIDC[] = {
@@ -3991,7 +5135,7 @@ bool IDSdatabase::HasImpossibleStrokeLowerBound(IDS* remain, const std::vector<I
 
         // <any=A,B> 的下界是 min(stroke(A), stroke(B))。
         // 无法计算笔画数时 GetStrokeRange 返回 0，因此不会误剪枝。
-        if(GetStrokeRange(term).minimum > maximum) return true;
+        if(GetSearchMatchStrokeMinimum(term) > maximum) return true;
     }
     return false;
 }
@@ -3999,6 +5143,7 @@ bool IDSdatabase::HasImpossibleStrokeLowerBound(IDS* remain, const std::vector<I
 // 返回值为是否命中任一条件；terms 为空表示全部条件已满足。
 bool IDSdatabase::IDSsearch(IDS* remain, std::vector<IDS*>& terms, IDSOwner* newRemain) {
     if(remain == nullptr) return false;
+    if(_activePreparedProfile) ++_activePreparedProfile->recursiveSearchCalls;
     auto simpleGlyphAny = [](IDS* term) -> SearchExpression* {
         if(!IsSearchExpression(term)) return nullptr;
         SearchExpression* any = AsSearchExpression(term);
@@ -4055,20 +5200,16 @@ bool IDSdatabase::IDSsearch(IDS* remain, std::vector<IDS*>& terms, IDSOwner* new
                 }
         if(canExpand && _cache_BasicIdeo.find(ideograph) == _cache_BasicIdeo.end()) {
             std::vector<IDS*> definitions = FindIDS(ideograph);
-            const bool hasOrigin = std::any_of(definitions.begin(), definitions.end(), HasHVOriginRange);
-            if(hasOrigin) {
-                const auto rawDefinitions = _rawIDSDB.find(ideograph);
-                if(rawDefinitions != _rawIDSDB.end())
-                    for(const auto& raw: rawDefinitions->second) {
-                        bool duplicate = false;
-                        for(IDS* cached: definitions)
-                            if(IDSequal(cached, raw.get())) {
-                                duplicate = true;
-                                break;
-                            }
-                        if(!duplicate) definitions.push_back(raw.get());
-                    }
-            }
+            // HV 缓存的递归展开可能丢失原 IDS 中的命名部件（如 穴j.w -> 笔画串）。
+            // 始终补入同一字形的原式，让多部件 search 能在原始定义内消费。
+            const auto rawDefinitions = _rawIDSDB.find(ideograph);
+            if(rawDefinitions != _rawIDSDB.end())
+                for(const auto& raw: rawDefinitions->second) {
+                    if(_ignoreOverlayStructureForMatch && ContainsOverlay(raw.get())) continue;
+                    const bool duplicate = std::any_of(definitions.begin(), definitions.end(),
+                        [&](IDS* cached) { return IDSequal(cached, raw.get()); });
+                    if(!duplicate) definitions.push_back(raw.get());
+                }
             for(IDS* expanded: definitions) {
                 IDSOwner          expandedCandidate = expanded->Clone();
                 IDSOwner          expandedRemain;
@@ -4195,7 +5336,22 @@ bool IDSdatabase::IDSsearch(IDS* remain, std::vector<IDS*>& terms, IDSOwner* new
 
     if(IsStroke(remain)) {
         Stroke* remainStroke = AsStroke(remain);
-        if(remainStroke->isBasicStroke()) return termFound;
+        if(remainStroke->isBasicStroke()) {
+            for(size_t index=0;index<terms.size();++index) {
+                bool matched=false;
+                if(IsIdeograph(terms[index])) matched=MatchSingleStrokeSearchTerm(remainStroke,*AsIdeograph(terms[index]));
+                else if(auto* any=simpleGlyphAny(terms[index]))
+                    for(const auto& choice: any->GetTerms())
+                        if(MatchSingleStrokeSearchTerm(remainStroke,*AsIdeograph(choice.get()))) { matched=true; break; }
+                if(matched) {
+                    remainStroke->GetStrokeRef().clear();
+                    terms.erase(terms.begin()+index);
+                    saveRemainder();
+                    return true; // 一条实际笔画只能消耗一个条件。
+                }
+            }
+            return termFound;
+        }
 
         std::vector<Stroke_Data>& strokes = remainStroke->GetStrokeRef();
         for(size_t termIndex = 0; termIndex < terms.size(); termIndex++) {
@@ -4203,10 +5359,10 @@ bool IDSdatabase::IDSsearch(IDS* remain, std::vector<IDS*>& terms, IDSOwner* new
             SearchExpression* any = simpleGlyphAny(term);
             if(!IsIdeograph(term) && any == nullptr) continue;
             const std::string component = IsIdeograph(term) ? AsIdeograph(term)->toString() : "";
-            if(any == nullptr && _strokeDB.find(component) == _strokeDB.end()) continue;
+            if(any == nullptr && _strokeDB.find(component) == _strokeDB.end() && !IsSingleStrokeIdeograph(*AsIdeograph(term))) continue;
             for(size_t strokeIndex = strokes.size(); strokeIndex > 0; strokeIndex--) {
                 const Stroke_Data& token = strokes[strokeIndex - 1];
-                bool matched = any == nullptr ? token.stroke == component : false;
+                bool matched = any == nullptr ? MatchSingleStrokeToken(token,*AsIdeograph(term)) : false;
                 if(any != nullptr)
                     for(const auto& choice: any->GetTerms())
                         if(MatchSingleStrokeToken(token, *AsIdeograph(choice.get()))) {
@@ -4227,456 +5383,6 @@ bool IDSdatabase::IDSsearch(IDS* remain, std::vector<IDS*>& terms, IDSOwner* new
 
     if(termFound) saveRemainder();
     return termFound;
-}
-
-bool IDSdatabase::ContainsQueryOnlyOperator(IDS* ids) {
-    if(IsSearchParam(ids) || IsSearchExpression(ids) || IsVariable(ids)) return true;
-    if(!IsPattern(ids)) return false;
-
-    Pattern* pattern = AsPattern(ids);
-    if(pattern->GetOptionalInt() == IDS_ANY_SURROUND_POSITION) return true;
-    if(IsReplaceIDC(pattern->GetIDC()) || IsSubtractIDC(pattern->GetIDC())) return true;
-    if(pattern->GetIDC() == IDC_OVERLAY)
-        for(const OverlapMatrix& matrix: pattern->GetOverlapMatrices())
-            if(matrix.HasQueryWildcard()) return true;
-
-    for(const auto& child: pattern->GetpIDSRef())
-        if(ContainsQueryOnlyOperator(child.get())) return true;
-    return false;
-}
-
-IDSOwnerList IDSdatabase::BuildComponentVariants(Ideograph component) {
-    IDSOwnerList variants;
-    for(auto componentIDS: FindIDS(component)) {
-        IDSOwnerList alternatives = HVExtractOwned(componentIDS);
-        for(auto& normalizedVariant: alternatives) {
-            bool duplicate = false;
-            for(const auto& existing: variants)
-                if(IDSequal(existing.get(), normalizedVariant.get())) {
-                    duplicate = true;
-                    break;
-                }
-            if(!duplicate) variants.push_back(std::move(normalizedVariant));
-        }
-    }
-    return variants;
-}
-
-IDSOwner IDSdatabase::ReplaceArrangementComponents(Pattern* pattern, const Ideograph& sourceComponent,
-    const IDSOwnerList& componentVariants, IDS* replacement, bool& replaced) {
-    const IDSOwnerList& originalChildren = pattern->GetpIDSRef();
-    IDSOwnerList        children;
-    children.reserve(originalChildren.size());
-    for(const auto& child: originalChildren)
-        children.push_back(ReplaceComponent(child.get(), sourceComponent, componentVariants, replacement, replaced));
-
-    IDSOwnerList replacedChildren;
-    replacedChildren.reserve(children.size());
-    const size_t originalSplit = pattern->GetPreferSplitPoint();
-    size_t       newSplit      = SIZE_MAX;
-    for(size_t index = 0; index < children.size();) {
-        const size_t fragmentLength =
-            FindArrangementFragmentLength(children, index, pattern->GetIDC(), componentVariants);
-        if(fragmentLength != 0) {
-            replacedChildren.push_back(replacement->Clone());
-            if(originalSplit != SIZE_MAX && originalSplit >= index && originalSplit < index + fragmentLength)
-                newSplit = replacedChildren.size() - 1;
-            index   += fragmentLength;
-            replaced = true;
-        } else {
-            replacedChildren.push_back(std::move(children[index]));
-            if(originalSplit == index) newSplit = replacedChildren.size() - 1;
-            index++;
-        }
-    }
-
-    int overlayRange[2];
-    pattern->GetOverlayRange(overlayRange);
-    std::vector<IDS*> childPointers = BorrowIDSList(replacedChildren);
-    return IDSOwner(new Pattern(pattern->GetIDC(), childPointers, newSplit, overlayRange, pattern->GetOverlayType(),
-        pattern->GetOptionalInt(), {}, pattern->GetOverlayRangeFlags()));
-}
-
-IDSOwner IDSdatabase::ReplaceComponent(IDS* ids, const Ideograph& sourceComponent,
-    const IDSOwnerList& componentVariants, IDS* replacement, bool& replaced) {
-    if(IsIdeograph(ids)) {
-        if(*AsIdeograph(ids) == sourceComponent) {
-            replaced = true;
-            return replacement->Clone();
-        }
-        return ids->Clone();
-    }
-    if(!IsPattern(ids)) return ids->Clone();
-
-    for(const auto& variant: componentVariants)
-        if(IDSequal(ids, variant.get())) {
-            replaced = true;
-            return replacement->Clone();
-        }
-
-    Pattern* pattern = AsPattern(ids);
-    if(IsArrangeIDC(pattern->GetIDC()))
-        return ReplaceArrangementComponents(pattern, sourceComponent, componentVariants, replacement, replaced);
-
-    IDSOwnerList children;
-    children.reserve(PatternChildCount(pattern));
-    for(const auto& child: pattern->GetpIDSRef())
-        children.push_back(ReplaceComponent(child.get(), sourceComponent, componentVariants, replacement, replaced));
-
-    int overlayRange[2];
-    pattern->GetOverlayRange(overlayRange);
-    std::vector<IDS*> childPointers = BorrowIDSList(children);
-    return IDSOwner(new Pattern(pattern->GetIDC(), childPointers, pattern->GetPreferSplitPoint(), overlayRange,
-        pattern->GetOverlayType(), pattern->GetOptionalInt(), {}, pattern->GetOverlayRangeFlags()));
-}
-
-static IDSOwner RemoveComponent(
-    IDS* ids, const Ideograph& sourceComponent, const IDSOwnerList& componentVariants,
-    size_t targetIndex, size_t& occurrence, bool& removed);
-
-static IDSOwner RemoveArrangementComponents(
-    Pattern* pattern, const Ideograph& sourceComponent, const IDSOwnerList& componentVariants,
-    size_t targetIndex, size_t& occurrence, bool& removed) {
-    const IDSOwnerList& originalChildren = pattern->GetpIDSRef();
-    IDSOwnerList        children;
-    children.reserve(originalChildren.size());
-    const size_t originalSplit = pattern->GetPreferSplitPoint();
-    size_t       newSplit      = SIZE_MAX;
-    for(size_t index = 0; index < originalChildren.size();) {
-        const size_t fragmentLength = removed ? 0 :
-            FindArrangementFragmentLength(originalChildren, index, pattern->GetIDC(), componentVariants);
-        if(fragmentLength != 0) {
-            if(occurrence++ == targetIndex) {
-                removed = true;
-                index += fragmentLength;
-                continue;
-            }
-            for(size_t offset = 0; offset < fragmentLength; offset++) {
-                if(index + offset == originalSplit) newSplit = children.size();
-                children.push_back(originalChildren[index + offset]->Clone());
-            }
-            index += fragmentLength;
-            continue;
-        }
-        IDSOwner reduced = removed ? originalChildren[index]->Clone() :
-            RemoveComponent(originalChildren[index].get(), sourceComponent, componentVariants,
-                targetIndex, occurrence, removed);
-        if(index == originalSplit && reduced != nullptr) newSplit = children.size();
-        if(reduced != nullptr) children.push_back(std::move(reduced));
-        index++;
-    }
-
-    if(!removed) return pattern->Clone();
-    if(children.empty()) return IDSOwner();
-    if(children.size() == 1) return std::move(children.front());
-
-    int overlayRange[2];
-    pattern->GetOverlayRange(overlayRange);
-    std::vector<IDS*> childPointers = BorrowIDSList(children);
-    return IDSOwner(new Pattern(pattern->GetIDC(), childPointers, newSplit, overlayRange, pattern->GetOverlayType(),
-        pattern->GetOptionalInt(), {}, pattern->GetOverlayRangeFlags()));
-}
-
-static IDSOwner RemoveComponent(
-    IDS* ids, const Ideograph& sourceComponent, const IDSOwnerList& componentVariants,
-    size_t targetIndex, size_t& occurrence, bool& removed) {
-    if(IsIdeograph(ids)) {
-        if(*AsIdeograph(ids) == sourceComponent) {
-            if(occurrence++ == targetIndex) {
-                removed = true;
-                return IDSOwner();
-            }
-        }
-        return ids->Clone();
-    }
-    // 笔画链是不可拆分的单元，不能将其内部笔画列为减法位置。
-    if(!IsPattern(ids)) return ids->Clone();
-
-    for(const auto& variant: componentVariants)
-        if(IDSequal(ids, variant.get())) {
-            if(occurrence++ == targetIndex) {
-                removed = true;
-                return IDSOwner();
-            }
-            return ids->Clone();
-        }
-
-    Pattern* pattern = AsPattern(ids);
-    if(IsArrangeIDC(pattern->GetIDC()))
-        return RemoveArrangementComponents(pattern, sourceComponent, componentVariants,
-            targetIndex, occurrence, removed);
-
-    const IDSOwnerList& originalChildren = pattern->GetpIDSRef();
-    IDSOwnerList        children;
-    children.reserve(originalChildren.size());
-    const size_t originalSplit = pattern->GetPreferSplitPoint();
-    size_t       newSplit      = SIZE_MAX;
-    for(size_t index = 0; index < originalChildren.size(); index++) {
-        IDSOwner reduced = removed ? originalChildren[index]->Clone() :
-            RemoveComponent(originalChildren[index].get(), sourceComponent, componentVariants,
-                targetIndex, occurrence, removed);
-        if(reduced == nullptr) continue;
-        if(index == originalSplit) newSplit = children.size();
-        children.push_back(std::move(reduced));
-    }
-
-    if(!removed) return ids->Clone();
-    if(children.empty()) return IDSOwner();
-    if(children.size() == 1) return std::move(children.front());
-
-    int overlayRange[2];
-    pattern->GetOverlayRange(overlayRange);
-    std::vector<IDS*> childPointers = BorrowIDSList(children);
-    return IDSOwner(new Pattern(pattern->GetIDC(), childPointers, newSplit, overlayRange, pattern->GetOverlayType(),
-        pattern->GetOptionalInt(), {}, pattern->GetOverlayRangeFlags()));
-}
-
-IDSOwnerList IDSdatabase::BuildReplaceQueries(Pattern* replaceQuery) {
-    IDSOwnerList queries;
-    if(PatternChildCount(replaceQuery) != 3) return queries;
-
-    IDS* source          = PatternChild(replaceQuery, 0);
-    IDS* sourceComponent = PatternChild(replaceQuery, 1);
-    IDS* replacement     = PatternChild(replaceQuery, 2);
-    if(!IsIdeograph(source) || !IsIdeograph(sourceComponent) ||
-        (!IsWildcard(replacement) && ContainsQueryOnlyOperator(replacement)))
-        return queries;
-
-    const Ideograph component         = *AsIdeograph(sourceComponent);
-    IDSOwnerList    componentVariants = BuildComponentVariants(component);
-    for(auto sourceIDS: FindIDS(*AsIdeograph(source))) {
-        IDSOwnerList sourceAlternatives = HVExtractOwned(sourceIDS);
-        for(const auto& normalizedSource: sourceAlternatives) {
-            bool     replaced = false;
-            IDSOwner query =
-                ReplaceComponent(normalizedSource.get(), component, componentVariants, replacement, replaced);
-            if(!replaced) continue;
-
-            bool duplicate = false;
-            for(const auto& existing: queries)
-                if(IDSequal(existing.get(), query.get())) {
-                    duplicate = true;
-                    break;
-                }
-            if(!duplicate) queries.push_back(std::move(query));
-        }
-    }
-    return queries;
-}
-
-IDSOwnerList IDSdatabase::BuildSubtractQueries(Pattern* subtractQuery) {
-    IDSOwnerList queries;
-    if(PatternChildCount(subtractQuery) != 2) return queries;
-
-    IDS* source          = PatternChild(subtractQuery, 0);
-    IDS* sourceComponent = PatternChild(subtractQuery, 1);
-    if(!IsIdeograph(source) || !IsIdeograph(sourceComponent)) return queries;
-
-    const Ideograph component         = *AsIdeograph(sourceComponent);
-    IDSOwnerList    componentVariants = BuildComponentVariants(component);
-    auto countOccurrences = [&](IDS* value) {
-        size_t count = 0;
-        bool removed = false;
-        RemoveComponent(value, component, componentVariants, SIZE_MAX, count, removed);
-        return count;
-    };
-    std::unordered_set<std::string> visiting;
-    std::function<IDSOwner(IDS*, size_t)> expandForSubtraction;
-    expandForSubtraction = [&](IDS* value, size_t depth) -> IDSOwner {
-        if(value == nullptr) return IDSOwner();
-        if(IsIdeograph(value)) {
-            const Ideograph glyph = *AsIdeograph(value);
-            if(glyph == component || depth == 0 || !visiting.insert(glyph.toString()).second)
-                return value->Clone();
-            IDSOwner best = value->Clone();
-            size_t bestCount = 0;
-            for(IDS* candidate: FindIDS(glyph)) {
-                IDSOwner expanded = expandForSubtraction(candidate, depth - 1);
-                const size_t count = countOccurrences(expanded.get());
-                if(count > bestCount) {
-                    bestCount = count;
-                    best = std::move(expanded);
-                }
-            }
-            visiting.erase(glyph.toString());
-            return best;
-        }
-        if(!IsPattern(value) || depth == 0) return value->Clone();
-        for(const auto& variant: componentVariants)
-            if(IDSequal(value, variant.get())) return value->Clone();
-        Pattern* pattern = AsPattern(value);
-        IDSOwnerList children;
-        for(const auto& child: pattern->GetpIDSRef())
-            children.push_back(expandForSubtraction(child.get(), depth));
-        int range[2] = {0, 0};
-        pattern->GetOverlayRange(range);
-        std::vector<IDS*> childPointers = BorrowIDSList(children);
-        return IDSOwner(new Pattern(pattern->GetIDC(), childPointers, pattern->GetPreferSplitPoint(), range,
-            pattern->GetOverlayType(), pattern->GetOptionalInt(), {}, pattern->GetOverlayRangeFlags()));
-    };
-    IDSOwner canonicalSource;
-    size_t maximumOccurrences = 0;
-    for(auto sourceIDS: FindIDS(*AsIdeograph(source))) {
-        IDSOwnerList sourceAlternatives = HVExtractOwned(sourceIDS);
-        for(const auto& normalizedSource: sourceAlternatives) {
-            IDSOwner expanded = expandForSubtraction(normalizedSource.get(), 4);
-            const size_t count = countOccurrences(expanded.get());
-            if(count > maximumOccurrences) {
-                maximumOccurrences = count;
-                // 不把不同来源式的第 n 个位置混为同一个编号。
-                canonicalSource = std::move(expanded);
-            }
-        }
-    }
-    if(canonicalSource == nullptr) return queries;
-    bool removed = false;
-    size_t occurrence = 0;
-    IDSOwner query = RemoveComponent(canonicalSource.get(), component, componentVariants,
-        static_cast<size_t>(subtractQuery->GetOptionalInt()), occurrence, removed);
-    if(removed && query != nullptr) {
-        if(IsIdeograph(query.get())) {
-            for(IDS* definition: FindIDS(*AsIdeograph(query.get()))) {
-                if(definition->GetUniqueSeparator().empty()) continue;
-                IDSOwner shape = definition->Clone();
-                shape->SetUniqueSeparator("");
-                bool duplicate = false;
-                for(const auto& existing: queries)
-                    if(IDSequal(existing.get(), shape.get())) {
-                        duplicate = true;
-                        break;
-                    }
-                if(!duplicate) queries.push_back(std::move(shape));
-            }
-        }
-        queries.push_back(std::move(query));
-    }
-    return queries;
-}
-
-IDSOwner IDSdatabase::PreprocessReplaceSubtractQuery(IDS* ids, size_t maximum) {
-    if(ids == nullptr || maximum == 0) return IDSOwner();
-
-    auto makeAny = [&](const IDSOwnerList& choices) -> IDSOwner {
-        if(choices.empty()) return IDSOwner();
-        if(choices.size() == 1) return choices.front()->Clone();
-
-        IDSOwnerList alternatives;
-        for(const auto& choice: choices) {
-            bool truncated = false;
-            AppendUniqueOwned(alternatives, choice->Clone(), maximum, truncated);
-            if(alternatives.size() >= maximum) break;
-        }
-        if(alternatives.empty()) return IDSOwner();
-        if(alternatives.size() == 1) return alternatives.front()->Clone();
-        return IDSOwner(new SearchExpression(std::move(alternatives), SEARCH_EXPRESSION_ANY));
-    };
-
-    auto appendClone = [maximum](IDSOwnerList& target, IDS* value) {
-        if(value == nullptr) return;
-        bool truncated = false;
-        AppendUniqueOwned(target, value->Clone(), maximum, truncated);
-    };
-
-    std::function<IDSOwner(IDS*)> preprocessNode;
-    auto appendChoice = [&](IDSOwnerList& target, const IDSOwner& choice, bool flattenAny) {
-        if(choice == nullptr) return;
-        if(flattenAny && IsSearchExpression(choice.get()) &&
-            AsSearchExpression(choice.get())->GetMode() == SEARCH_EXPRESSION_ANY &&
-            AsSearchExpression(choice.get())->GetExceptTerms().empty()) {
-            for(const auto& nested: AsSearchExpression(choice.get())->GetTerms())
-                appendClone(target, nested.get());
-            return;
-        }
-        appendClone(target, choice.get());
-    };
-
-    preprocessNode = [&](IDS* value) -> IDSOwner {
-        if(value == nullptr) return IDSOwner();
-
-        if(IsReplaceQuery(value) || IsSubtractQuery(value))
-            return makeAny(ExpandQueryOnlyTerm(value));
-
-        if(IsSearchExpression(value)) {
-            SearchExpression* search = AsSearchExpression(value);
-            IDSOwnerList        terms;
-            IDSOwnerList        exceptTerms;
-            const bool          flattenTerms = search->GetMode() != SEARCH_EXPRESSION_ALL;
-
-            for(const auto& term: search->GetTerms()) {
-                IDSOwner choice = preprocessNode(term.get());
-                if(choice == nullptr) return IDSOwner();
-                appendChoice(terms, choice, flattenTerms);
-            }
-            for(const auto& term: search->GetExceptTerms()) {
-                IDSOwner choice = preprocessNode(term.get());
-                if(choice == nullptr) return IDSOwner();
-                // Each exception term excludes independently, so generated
-                // replacement/subtraction alternatives can be flattened.
-                appendChoice(exceptTerms, choice, true);
-            }
-            return IDSOwner(new SearchExpression(
-                std::move(terms), search->GetMode(), std::move(exceptTerms)));
-        }
-
-        if(!IsPattern(value)) return value->Clone();
-
-        Pattern*    pattern = AsPattern(value);
-        IDSOwnerList children;
-        children.reserve(pattern->GetpIDSRef().size());
-        for(const auto& child: pattern->GetpIDSRef()) {
-            IDSOwner expanded = preprocessNode(child.get());
-            if(expanded == nullptr) return IDSOwner();
-            children.push_back(std::move(expanded));
-        }
-
-        std::vector<IDS*> childPointers;
-        childPointers.reserve(children.size());
-        for(const auto& child: children)
-            childPointers.push_back(child.get());
-
-        int overlayRange[2] = {0, 0};
-        pattern->GetOverlayRange(overlayRange);
-        return IDSOwner(new Pattern(pattern->GetIDC(), childPointers, pattern->GetPreferSplitPoint(),
-            overlayRange, pattern->GetOverlayType(), pattern->GetOptionalInt(), {}, pattern->GetOverlayRangeFlags()));
-    };
-
-    return preprocessNode(ids);
-}
-
-IDSOwnerList IDSdatabase::ExpandQueryOnlyTerm(IDS* term) {
-    if(term == nullptr) return IDSOwnerList();
-    if(IsSubtractQuery(term)) return BuildSubtractQueries(AsPattern(term));
-    if(IsReplaceQuery(term)) return BuildReplaceQueries(AsPattern(term));
-
-    IDSOwnerList out;
-    out.push_back(term->Clone());
-    return out;
-}
-
-std::vector<IDSOwnerList> IDSdatabase::ExpandQueryOnlyTerms(const IDSOwnerList& terms) {
-    std::vector<IDSOwnerList>   out;
-    IDSOwnerList                current;
-    std::function<void(size_t)> expand = [&](size_t index) {
-        if(index == terms.size()) {
-            IDSOwnerList expanded;
-            expanded.reserve(current.size());
-            for(const auto& term: current)
-                expanded.push_back(term->Clone());
-            out.push_back(std::move(expanded));
-            return;
-        }
-
-        const IDSOwnerList alternatives = ExpandQueryOnlyTerm(terms[index].get());
-        if(alternatives.empty()) return;
-
-        for(const auto& alternative: alternatives) {
-            current.push_back(alternative->Clone());
-            expand(index + 1);
-            current.pop_back();
-        }
-    };
-    expand(0);
-    return out;
 }
 
 IDSOwnerList IDSdatabase::ExpandIWDSQuery(IDS* ids, size_t maximum) {
@@ -4970,8 +5676,7 @@ IDSOwnerList IDSdatabase::BuildEquivalentQueryOwners(IDS* ids, size_t maximum) {
     std::function<IDSOwnerList(IDS*)>                             expandYibaiNode;
     std::function<std::vector<IDSOwnerList>(const IDSOwnerList&)> expandYibaiList;
 
-    // yibai 用“⿳ABC”表示“⿴(⿱AC)B”。只有当“⿱AC”确实
-    // 是数据库中的字形部件时才展开，避免把所有三层结构都误当成包围结构。
+    // 三段式补名与运行时使用相同的重复／例外条件，不能绕过全包围逆推限制。
     std::function<bool(IDS*, IDS*)> sameYibaiShape = [&](IDS* left, IDS* right) {
         if(left == nullptr || right == nullptr || left->GetType() != right->GetType()) return false;
         if(IsIdeograph(left)) return AsIdeograph(left)->GetPured() == AsIdeograph(right)->GetPured();
@@ -4987,15 +5692,17 @@ IDSOwnerList IDSdatabase::BuildEquivalentQueryOwners(IDS* ids, size_t maximum) {
         return true;
     };
 
-    auto findYibaiWrappers = [&](IDS* top, IDS* bottom) {
+    auto findYibaiWrappers = [&](IDS* top, IDS* bottom, IDCtype axis) {
         std::vector<Ideograph> wrappers;
+        if(_strictEnclosureMatchForMatch) return wrappers;
         for(const auto& entry: _rawIDSDB) {
             Ideograph wrapper = entry.first;
             if(wrapper.inPUA()) continue;
             for(const auto& definition: entry.second) {
                 if(!IsPattern(definition.get())) continue;
                 Pattern* pattern = AsPattern(definition.get());
-                if(pattern->GetIDC() != IDC_ABOVE_BELOW || PatternChildCount(pattern) != 2) continue;
+                if(HVArrangementType(pattern) != axis || PatternChildCount(pattern) != 2 ||
+                    !IsFullEnclosureBridge(&wrapper, PatternChild(pattern, 0), PatternChild(pattern, 1), axis)) continue;
                 if(sameYibaiShape(PatternChild(pattern, 0), top) && sameYibaiShape(PatternChild(pattern, 1), bottom)) {
                     wrappers.push_back(wrapper);
                     break;
@@ -5095,10 +5802,12 @@ IDSOwnerList IDSdatabase::BuildEquivalentQueryOwners(IDS* ids, size_t maximum) {
             pattern->GetOverlayRange(overlayRange);
             appendYibai(result,
                 IDSOwner(new Pattern(pattern->GetIDC(), childPointers, pattern->GetPreferSplitPoint(), overlayRange,
-                    pattern->GetOverlayType(), pattern->GetOptionalInt(), {}, pattern->GetOverlayRangeFlags())));
+                    pattern->GetOverlayType(), pattern->GetOptionalInt(), pattern->GetHVOriginRanges(), pattern->GetOverlayRangeFlags())));
 
-            if(pattern->GetIDC() == IDC_ABOVE_MIDDLE_BELOW && childPointers.size() == 3) {
-                const std::vector<Ideograph> wrappers = findYibaiWrappers(childPointers[0], childPointers[2]);
+            if((pattern->GetIDC() == IDC_ABOVE_MIDDLE_BELOW || pattern->GetIDC() == IDC_LEFT_MIDDLE_RIGHT) &&
+                childPointers.size() == 3) {
+                const std::vector<Ideograph> wrappers = findYibaiWrappers(childPointers[0], childPointers[2],
+                    HVArrangementType(pattern));
                 for(const Ideograph& wrapper: wrappers) {
                     Ideograph         wrapperCopy = wrapper;
                     std::vector<IDS*> compatibleChildren;
@@ -5234,7 +5943,8 @@ IDSOwnerList IDSdatabase::BuildEquivalentQueryOwners(IDS* ids, size_t maximum) {
 
     // search 的 HV/IWDS 候选来自同一个原始条件时，可以合并成一个
     // 查询树；这样数据库只需遍历一次，并且等同查询更容易理解。
-    if(out.size() > 1 && IsSearchExpression(ids)) {
+    if(out.size() > 1 && IsSearchExpression(ids) &&
+        AsSearchExpression(ids)->GetMode()!=SEARCH_EXPRESSION_MATCH_ALL) {
         SearchExpression* first     = AsSearchExpression(out.front().get());
         bool              mergeable = first != nullptr;
         for(const auto& query: out) {
@@ -5315,16 +6025,33 @@ IDSOwnerList IDSdatabase::BuildEquivalentQueryOwners(IDS* ids, size_t maximum) {
     return out;
 }
 
+static std::vector<std::string> EquivalentQueryTexts(const IDSOwnerList& queries) {
+    std::vector<std::string> result;
+    for(const auto& query: queries) {
+        const std::string text = query->toString();
+        if(std::find(result.begin(), result.end(), text) == result.end()) result.push_back(text);
+    }
+    return result;
+}
+
 std::vector<IDSMatchDetail> IDSdatabase::MatchDetailed(IDS* ids, const IDSqueryOptions& options) {
+    ScopedBoolean searchCache(_cacheSearchStates, options.cacheSearchStates);
     std::vector<IDSMatchDetail> details;
     if(ids == nullptr) return details;
+    QueryPlanScope planScope(*this,options.precompileQueryPlan);
+    ComponentViewScope componentScope(*this,options);
+    if(_queryReadDepth == 1) _fixedGlyphMatches.clear();
 
     const std::vector<Ideograph> matches = MatchQuery(ids, options);
+    if(options.progress) options.progress("Building details",0,matches.size());
     std::vector<std::string> equivalentQueries;
+    IDSOwnerList detailAlternatives;
     {
         ScopedQueryProfileTimer timer(options.profile != nullptr ? &options.profile->detailSyntaxUs : nullptr);
-        equivalentQueries = GetEquivalentQueries(ids);
+        detailAlternatives = BuildEquivalentQueryOwners(ids);
+        equivalentQueries = EquivalentQueryTexts(detailAlternatives);
     }
+    const auto detailPreprocessRules = _queryPreprocessRules;
     std::unordered_map<std::string, size_t> equivalentIndexes;
     for(size_t index = 0; index < equivalentQueries.size(); index++)
         equivalentIndexes.emplace(equivalentQueries[index], index);
@@ -5334,25 +6061,42 @@ std::vector<IDSMatchDetail> IDSdatabase::MatchDetailed(IDS* ids, const IDSqueryO
         options.overlapMatchMode == IDS_OVERLAP_MATCH_CONSTRAINED);
     ScopedBoolean strictEnclosure(_strictEnclosureMatchForMatch, options.strictEnclosureMatch);
     details.reserve(matches.size());
+    PrepareQueryPlan(ids,options);
+    PrepareComponentViews(ids);
     {
         ScopedQueryProfileTimer timer(options.profile != nullptr ? &options.profile->detailBuildUs : nullptr);
+        size_t processed=0;
         for(const Ideograph& glyph: matches) {
+            if(options.progress && (processed==0 || processed*100/matches.size() !=
+                (processed-1)*100/matches.size()))
+                options.progress("Building details",processed,matches.size());
+            ++processed;
             if(options.profile != nullptr) ++options.profile->detailedGlyphs;
             IDSMatchDetail detail;
-            if(BuildMatchDetailForGlyph(glyph, ids, options, equivalentIndexes, detail))
+            // 树与等价式共享，但单字匹配追加的溯源不能泄漏到下一字形。
+            _queryPreprocessRules = detailPreprocessRules;
+            if(BuildMatchDetailForGlyph(glyph, ids, options, detailAlternatives, equivalentIndexes, detail))
                 details.push_back(std::move(detail));
         }
     }
+    if(options.progress) options.progress("Complete",1,1);
     return details;
 }
+void IDSdatabase::PrepareComponentViewCache(const IDSqueryOptions& options, std::function<void(int)> progress) {
+    if(!options.cacheComponentViews || !options.prepareStructureViews) return;
+    if(progress) progress(0);
+    ComponentViewScope cacheScope(*this,options);
+    ScopedBoolean overlay(_ignoreOverlayStructureForMatch,options.filter.ignoreOverlayStructure);
+    ScopedBoolean overlap(_constrainOverlapForMatch,options.overlapMatchMode == IDS_OVERLAP_MATCH_CONSTRAINED);
+    ScopedBoolean enclosure(_strictEnclosureMatchForMatch,options.strictEnclosureMatch);
+    BuildPreparedStructureAxis(IDC_HORIZONAL_ARRANGE,options.profile,
+        progress ? std::function<void(int)>([&](int value) { progress(value/2); }) : std::function<void(int)>());
+    BuildPreparedStructureAxis(IDC_VERTICAL_ARRANGE,options.profile,
+        progress ? std::function<void(int)>([&](int value) { progress(50+value/2); }) : std::function<void(int)>());
+    if(progress) progress(100);
+}
 std::vector<std::string> IDSdatabase::GetEquivalentQueries(IDS* ids) {
-    std::vector<std::string> result;
-    const IDSOwnerList       queries = BuildEquivalentQueryOwners(ids);
-    for(const auto& query: queries) {
-        const std::string text = query->toString();
-        if(std::find(result.begin(), result.end(), text) == result.end()) result.push_back(text);
-    }
-    return result;
+    return EquivalentQueryTexts(BuildEquivalentQueryOwners(ids));
 }
 
 static bool MatchPathResourceOverlaps(const std::string& left, const std::string& right) {
@@ -5480,6 +6224,7 @@ bool IDSdatabase::FindMatchPath(IDS* candidate, IDS* query, const std::string& p
     std::vector<IDSMatchPath>& result, const std::vector<std::string>* usedPaths) {
     result.clear();
     if(candidate == nullptr || query == nullptr) return false;
+    ScopedBoolean structuralParts(_structuralPartMatch,_structuralPartMatch || IsPattern(query));
 
     auto appendNode = [&result, &path, &queryPath]() {
         IDSMatchPath record;
@@ -5602,10 +6347,35 @@ bool IDSdatabase::FindMatchPath(IDS* candidate, IDS* query, const std::string& p
     const bool exactMatch      = IDSequal(candidate, query);
     const bool structuralMatch = !exactMatch && IDSmatch(candidate, query);
     if((exactMatch || structuralMatch) && MatchPathAvailable(path, usedPaths)) {
+        auto traceReassociation = [&]() {
+            if(!structuralMatch || !IsPattern(candidate) || !IsPattern(query)) return false;
+            VariableBindingScope bindings(_variableBindings);
+            std::vector<IDSMatchPath> paths;
+            BuildHVMatchPaths(query, candidate, queryPath, path, paths);
+            if(paths.empty())
+                MatchOverlayLayout(AsPattern(candidate), AsPattern(query), &paths, path, queryPath);
+            if(paths.empty())
+                MatchReassociatedEnclosure(AsPattern(candidate), AsPattern(query), &paths, path, queryPath);
+            if(paths.empty())
+                MatchInternalEnclosureReassociation(AsPattern(candidate), AsPattern(query), &paths, path, queryPath);
+            if(paths.empty())
+                MatchThreeSidedEnclosureLayout(AsPattern(candidate), AsPattern(query), &paths, path, queryPath);
+            if(paths.empty())
+                MatchFullEnclosureLayout(AsPattern(candidate), AsPattern(query), &paths, path, queryPath);
+            if(paths.empty())
+                MatchHVEnclosureViews(AsPattern(candidate), AsPattern(query), &paths, path, queryPath);
+            if(paths.empty())
+                MatchStructureLayouts(AsPattern(candidate), AsPattern(query), &paths, path, queryPath);
+            if(paths.empty()) return false;
+            for(const auto& record: paths)
+                if(!MatchPathAvailable(record.path, usedPaths)) return false;
+            result = std::move(paths);
+            return true;
+        };
         if(!structuralMatch || !IsPattern(candidate) || !IsPattern(query) ||
             AsPattern(candidate)->GetIDC() != AsPattern(query)->GetIDC() ||
             AsPattern(candidate)->GetpIDSRef().size() != AsPattern(query)->GetpIDSRef().size()) {
-            appendNode();
+            if(!traceReassociation()) appendNode();
             return true;
         }
 
@@ -5626,7 +6396,7 @@ bool IDSdatabase::FindMatchPath(IDS* candidate, IDS* query, const std::string& p
         }
         if(allChildrenMatched && !childPaths.empty())
             result = std::move(childPaths);
-        else
+        else if(!traceReassociation())
             appendNode();
         return true;
     }
@@ -5719,6 +6489,12 @@ void IDSdatabase::BuildHVMatchPaths(IDS* query, IDS* matched, const std::string&
 
     for(const auto& child: queryChildren) {
         SegmentChoices     choices;
+        // 字面命中也必须参与对齐；一的 #(H) 定义不能替代缓存里仍保留的一节点。
+        if(IsIdeograph(child.get())) {
+            IDSOwnerList literal;
+            literal.push_back(child->Clone());
+            appendSegment(choices,std::move(literal));
+        }
         const IDSOwnerList alternatives = IsIdeograph(child.get()) ? GetIDSOwned(*AsIdeograph(child.get()))
                                                                    : HVExtractOwned(child.get(), true, false, 64);
         for(const auto& alternative: alternatives) {
@@ -5728,6 +6504,15 @@ void IDSdatabase::BuildHVMatchPaths(IDS* query, IDS* matched, const std::string&
             else
                 segment.push_back(alternative->Clone());
             appendSegment(choices, std::move(segment));
+            if(queryArrangement == IDC_VERTICAL_ARRANGE && IsPattern(alternative.get()) &&
+                AsPattern(alternative.get())->GetIDC() == IDC_OVERLAY)
+                VisitOverlayLayouts(AsPattern(alternative.get()),"root",
+                    [&](Pattern* view, const std::vector<EnclosurePathMapping>&) {
+                        IDSOwnerList expanded;
+                        AppendClonedOwners(expanded,view->GetpIDSRef());
+                        appendSegment(choices,std::move(expanded));
+                        return false;
+                    });
         }
         if(choices.empty()) {
             IDSOwnerList literal;
@@ -5818,7 +6603,8 @@ void IDSdatabase::BuildHVMatchPaths(IDS* query, IDS* matched, const std::string&
     }
 }
 bool IDSdatabase::BuildMatchDetailForGlyph(Ideograph glyph, IDS* query, const IDSqueryOptions& options,
-    const std::unordered_map<std::string, size_t>& equivalentIndexes, IDSMatchDetail& detail) {
+    const IDSOwnerList& alternatives, const std::unordered_map<std::string, size_t>& equivalentIndexes,
+    IDSMatchDetail& detail) {
     detail                     = IDSMatchDetail();
     detail.glyph               = glyph;
     const bool trackMatchPaths = options.trackMatchPaths;
@@ -5847,7 +6633,6 @@ bool IDSdatabase::BuildMatchDetailForGlyph(Ideograph glyph, IDS* query, const ID
         return true;
     }
 
-    const IDSOwnerList alternatives        = BuildEquivalentQueryOwners(query);
     auto               copyPreprocessRules = [&](const IDSOwner& alternative) {
         detail.preprocessRules.clear();
         if(!trackMatchPaths || !IsSearchExpression(alternative.get()) || detail.matchPaths.empty()) {
@@ -5898,6 +6683,9 @@ bool IDSdatabase::BuildMatchDetailForGlyph(Ideograph glyph, IDS* query, const ID
         if(!collected) CollectQueryPreprocessRulesTree(alternative.get(), detail.preprocessRules);
     };
     auto tryEntries = [&](const IDSOwnerList& entries, IDSMatchSource source, const IDSOwner& alternative) {
+        PreparedStructureScope preparedScope(*this,alternative.get(),options);
+        ScopedBoolean viewScope(_matchingHVEnclosureView,
+            _matchingHVEnclosureView || source == IDS_MATCH_SOURCE_STROKE_NEUTRAL_CACHE);
         for(const auto& entry: entries) {
             _variableBindings.clear();
             if(!IDSmatch(entry.get(), alternative.get())) continue;
@@ -5998,8 +6786,13 @@ bool IDSdatabase::BuildMatchDetailForGlyph(Ideograph glyph, IDS* query, const ID
     return true;
 }
 std::vector<Ideograph> IDSdatabase::MatchQuery(IDS* ids, const IDSqueryOptions& options) {
+    ScopedBoolean searchCache(_cacheSearchStates, options.cacheSearchStates);
     std::vector<Ideograph> out;
     if(ids == nullptr) return out;
+    if(options.progress) options.progress("Preprocessing",0,0);
+    QueryPlanScope planScope(*this,options.precompileQueryPlan);
+    ComponentViewScope componentScope(*this,options);
+    if(_queryReadDepth == 1) _fixedGlyphMatches.clear();
 
     // Strict raw IDS duplicates are indexed separately so they are always
     // returned, even when their HV cache took a different expansion path.
@@ -6018,15 +6811,21 @@ std::vector<Ideograph> IDSdatabase::MatchQuery(IDS* ids, const IDSqueryOptions& 
     if(options.filter.resultFilter == IDS_RESULT_IGNORE_OTHER_LOCALES_BASE_ONLY ||
         options.filter.resultFilter == IDS_RESULT_IGNORE_OTHER_LOCALES_KEEP_IVS)
         alternativeOptions.filter.resultFilter = IDS_RESULT_ALL;
-    for(const auto& alternative: alternatives) {
-        const std::vector<Ideograph> matches = Match(alternative.get(), alternativeOptions);
+    if(!MatchSharedStructureQueries(alternatives,alternativeOptions,out))
+    for(size_t index=0; index<alternatives.size(); ++index) {
+        const auto progress = options.progress ? std::function<void(int)>([&](int percent) {
+            options.progress("Scanning",index*100+static_cast<size_t>(percent),alternatives.size()*100);
+        }) : std::function<void(int)>();
+        const std::vector<Ideograph> matches = MatchSingleExpression(alternatives[index].get(), alternativeOptions, progress);
         for(const Ideograph& match: matches)
             if(std::find(out.begin(), out.end(), match) == out.end()) out.push_back(match);
     }
     {
+        if(options.progress) options.progress("Filtering results",0,0);
         ScopedQueryProfileTimer timer(options.profile != nullptr ? &options.profile->resultFilterUs : nullptr);
         ApplyResultFilter(out, options);
     }
+    if(options.progress) options.progress("Matches ready",1,1);
     return out;
 }
 
@@ -6036,8 +6835,19 @@ std::vector<Ideograph> IDSdatabase::Match(IDS* ids, std::function<void(int)> pro
 
 std::vector<Ideograph> IDSdatabase::Match(
     IDS* ids, const IDSqueryOptions& options, std::function<void(int)> progressCallback) {
+    return MatchSingleExpression(ids, options, std::move(progressCallback));
+}
+
+std::vector<Ideograph> IDSdatabase::MatchSingleExpression(
+    IDS* ids, const IDSqueryOptions& options, std::function<void(int)> progressCallback) {
+    ScopedBoolean searchCache(_cacheSearchStates, options.cacheSearchStates);
+    ScopedBoolean searchPrefilter(_useSearchPresencePrefilter, options.useSearchPresencePrefilter);
+    ClearSearchStateCaches();
     std::vector<Ideograph> out;
     if(ids == nullptr) return out;
+    QueryPlanScope planScope(*this,options.precompileQueryPlan);
+    ComponentViewScope componentScope(*this,options);
+    if(_queryReadDepth == 1) _fixedGlyphMatches.clear();
 
     // Match() 也可能被上层直接调用，因此不能只依赖 MatchQuery 的预处理。
     // 预处理后的多个结果会收拢为一个 <any=...>，只进行一次数据库遍历。
@@ -6061,17 +6871,23 @@ std::vector<Ideograph> IDSdatabase::Match(
         options.overlapMatchMode == IDS_OVERLAP_MATCH_CONSTRAINED);
     ScopedBoolean strictEnclosure(_strictEnclosureMatchForMatch, options.strictEnclosureMatch);
     IDSOwnerList  queries;
+    PrepareQueryPlan(ids,options);
+    PrepareComponentViews(ids);
     queries.push_back(ids->Clone());
+    PreparedStructureScope preparedScope(*this,queries.front().get(),options);
     IdeographSet rawLiteralCandidates;
     IdeographSet indexedCandidates;
     bool hasRawLiteralIndex = false;
     bool hasIndexedCandidates = false;
     {
         ScopedQueryProfileTimer timer(options.profile != nullptr ? &options.profile->candidateIndexUs : nullptr);
-        hasRawLiteralIndex = FindRawLiteralSearchCandidates(ids, rawLiteralCandidates);
-        hasIndexedCandidates = FindIndexedSearchCandidates(ids, indexedCandidates);
+        if(options.progress) options.progress("Selecting candidates",0,0);
+        if(options.useComponentIndex) {
+            hasRawLiteralIndex = FindRawLiteralSearchCandidates(ids, rawLiteralCandidates);
+            hasIndexedCandidates = FindIndexedSearchCandidates(ids, indexedCandidates, options.profile, options.useSearchViewIndex);
+        }
     }
-    if(options.profile != nullptr) {
+    if(options.profile != nullptr && options.useComponentIndex) {
         ++options.profile->indexAttempts;
         if(hasIndexedCandidates) {
             ++options.profile->indexedPasses;
@@ -6085,6 +6901,16 @@ std::vector<Ideograph> IDSdatabase::Match(
     size_t       queryIndex   = 0;
     ScopedQueryProfileTimer scanTimer(options.profile != nullptr ? &options.profile->candidateScanUs : nullptr);
     for(const auto& query: queries) {
+        std::vector<IDS*> earlyTerms;
+        if(options.earlySearchStrokePrune && config.fuzzyMatch.unificationLevel == IWDS_UNIFICATION_NONE &&
+            IsSearchExpression(query.get())) {
+            auto* search = AsSearchExpression(query.get());
+            if(search->GetMode() == SEARCH_EXPRESSION_ALL && search->GetExceptTerms().empty() &&
+                search->GetTerms().size() > 1 &&
+                std::all_of(search->GetTerms().begin(),search->GetTerms().end(),
+                    [](const IDSOwner& term) { return IsIdeograph(term.get()); }))
+                for(const auto& term: search->GetTerms()) earlyTerms.push_back(term.get());
+        }
         const double      queryProgress = queryCount == 0 ? 0.0 : static_cast<double>(queryIndex) * 100.0 / queryCount;
         SearchExpression* topLevelExcept =
             IsSearchExpression(query.get()) && AsSearchExpression(query.get())->GetMode() == SEARCH_EXPRESSION_EXCEPT
@@ -6116,11 +6942,17 @@ std::vector<Ideograph> IDSdatabase::Match(
             bool       excludedByTopLevelExcept = false;
             const auto rawEntries               = _rawIDSDB.find(i.first);
             const auto composedEntries         = _strokeNeutralCompositionDB.find(i.first);
-            auto       evaluateEntries          = [&](const IDSOwnerList& entries, bool matchQuery) {
+            auto       evaluateEntries          = [&](const IDSOwnerList& entries, bool matchQuery, bool original = true) {
+                // 已组合缓存不再供给父层视图，其来源注解可能不对应原始树。
+                ScopedBoolean viewScope(_matchingHVEnclosureView, _matchingHVEnclosureView || !original);
                 for(const auto& j: entries) {
                     _variableBindings.clear();
                     if(options.filter.ignoreOverlayStructure && ContainsOverlay(j.get())) continue;
                     hasEligibleIDS = true;
+                    if(matchQuery && !earlyTerms.empty() && HasImpossibleStrokeLowerBound(j.get(),earlyTerms)) {
+                        if(options.profile) ++options.profile->earlyStrokePrunedEntries;
+                        continue;
+                    }
                     if(topLevelExcept != nullptr) {
                         if(MatchExceptTerms(j.get(), topLevelExcept->GetTerms())) {
                             excludedByTopLevelExcept = true;
@@ -6139,13 +6971,13 @@ std::vector<Ideograph> IDSdatabase::Match(
                 evaluateEntries(i.second, false);
                 if(rawEntries != _rawIDSDB.end()) evaluateEntries(rawEntries->second, false);
                 if(config.fuzzyMatch.strokeNeutralComposition && composedEntries != _strokeNeutralCompositionDB.end())
-                    evaluateEntries(composedEntries->second, false);
+                    evaluateEntries(composedEntries->second, false, false);
                 matched = hasEligibleIDS && !excludedByTopLevelExcept;
             } else {
                 matched = evaluateEntries(i.second, true);
                 if(!matched && config.fuzzyMatch.strokeNeutralComposition &&
                     composedEntries != _strokeNeutralCompositionDB.end())
-                    matched = evaluateEntries(composedEntries->second, true);
+                    matched = evaluateEntries(composedEntries->second, true, false);
                 // 带来源范围的 HV 展开可能遮蔽原始部件；原式倒排只筛选补查对象。
                 if(!matched && IsSearchExpression(query.get()) && rawEntries != _rawIDSDB.end()) {
                     if(!hasRawLiteralIndex || rawLiteralCandidates.find(i.first) != rawLiteralCandidates.end()) {
@@ -6190,6 +7022,7 @@ std::vector<Ideograph> IDSdatabase::Search(std::vector<Ideograph> ideographs) {
 }
 
 std::vector<Ideograph> IDSdatabase::Search(const IDSOwnerList& terms) {
+    ClearSearchStateCaches();
     std::vector<Ideograph> out;
     if(terms.empty()) return out;
 
@@ -6211,6 +7044,7 @@ std::vector<Ideograph> IDSdatabase::Search(const IDSOwnerList& terms) {
             matched = MatchSearchTerms(candidate.get(), terms);
             if(!matched && config.fuzzyMatch.strokeNeutralComposition &&
                 composedEntries != _strokeNeutralCompositionDB.end()) {
+                ScopedBoolean viewScope(_matchingHVEnclosureView, true);
                 for(const auto& ids: composedEntries->second) {
                     _iterStack.clear();
                     if(MatchSearchTerms(ids.get(), terms)) {
@@ -6229,6 +7063,7 @@ std::vector<Ideograph> IDSdatabase::Search(const IDSOwnerList& terms) {
             }
             if(!matched && config.fuzzyMatch.strokeNeutralComposition &&
                 composedEntries != _strokeNeutralCompositionDB.end()) {
+                ScopedBoolean viewScope(_matchingHVEnclosureView, true);
                 for(const auto& ids: composedEntries->second) {
                     _iterStack.clear();
                     if(MatchSearchTerms(ids.get(), terms)) {

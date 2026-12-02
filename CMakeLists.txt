@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(ids4c VERSION 0.4.1 LANGUAGES CXX)
+project(ids4c VERSION 0.5.0 LANGUAGES CXX)
 
 set(IDS4C_COPYRIGHT "Copyright 2026 Takushun Wu.")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/ids4c")
@@ -25,10 +25,6 @@ if(WIN32)
         target_sources(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/${target}_version.rc")
     endfunction()
 endif()
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(IDS4C_BUILD_GUI "Build the GTKmm desktop application" ON)
 option(IDS4C_BUILD_CLI "Build the command-line application" ON)
@@ -61,7 +57,6 @@ target_include_directories(ids4c_core
     PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/utf8cpp>
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
 )
 
 target_compile_options(ids4c_core
@@ -88,12 +83,42 @@ target_compile_definitions(ids4c_tinyxml2 PRIVATE
 
 add_library(ids4c_db
     src/db/idsdb.cpp
+    src/db/idsdb_stroke.cpp
+    src/db/idsdb_query_operators.cpp
+    src/db/idsdb_search.cpp
     src/db/idsdb_index.cpp
     src/db/idsdb_import.cpp
+    src/db/idsdb_overlay.cpp
+    src/db/idsdb_views.cpp
+    src/db/idsdb_query_plan.cpp
+    src/db/idsdb_component_views.cpp
+    src/db/idsdb_prepared_views.cpp
+    src/db/idsdb_view_cache_sqlite.cpp
+    src/db/idsdb_normalize.cpp
     src/db/idsdb_iwds.cpp
     src/db/idsdb_sqlite.cpp
 )
 add_library(ids4c::db ALIAS ids4c_db)
+
+# 缓存依据的规则源文件改变时，自动更新签名，避免开发构建继续复用旧规则的磁盘视图。
+set(IDS4C_VIEW_RULE_DIGESTS "")
+
+foreach(IDS4C_VIEW_RULE_FILE IN ITEMS
+    src/core/ids4c.cpp include/ids4c/ids4c.h include/ids4c/idsdb.h include/ids4c/idsconst.h
+    src/db/idsdb.cpp src/db/idsdb_stroke.cpp src/db/idsdb_query_operators.cpp src/db/idsdb_search.cpp
+    src/db/idsdb_query_internal.h src/db/idsdb_views.cpp src/db/idsdb_overlay.cpp
+    src/db/idsdb_component_views.cpp src/db/idsdb_prepared_views.cpp
+    src/db/idsdb_view_cache_sqlite.cpp src/db/idsdb_prepared_cache.h src/db/idsdb_internal.h
+    src/db/idsdb_iwds.cpp src/db/idsdb_import.cpp src/db/idsdb_sqlite.cpp)
+    set(IDS4C_VIEW_RULE_PATH "${PROJECT_SOURCE_DIR}/${IDS4C_VIEW_RULE_FILE}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${IDS4C_VIEW_RULE_PATH}")
+    file(SHA256 "${IDS4C_VIEW_RULE_PATH}" IDS4C_VIEW_RULE_DIGEST)
+    string(APPEND IDS4C_VIEW_RULE_DIGESTS "${IDS4C_VIEW_RULE_FILE}:${IDS4C_VIEW_RULE_DIGEST}\n")
+endforeach()
+
+string(SHA256 IDS4C_VIEW_RULE_SIGNATURE "${IDS4C_VIEW_RULE_DIGESTS}")
+set_property(SOURCE src/db/idsdb_view_cache_sqlite.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    "IDS4C_STRUCTURE_RULE_SIGNATURE=\"${IDS4C_VIEW_RULE_SIGNATURE}\"")
 target_link_libraries(ids4c_db PUBLIC ids4c::core PkgConfig::SQLITE3 PRIVATE ids4c::tinyxml2)
 target_compile_options(ids4c_db
     PRIVATE
@@ -113,6 +138,7 @@ if(IDS4C_BUILD_CLI)
     add_executable(ids4c::cli ALIAS ids4c_cli)
     target_link_libraries(ids4c_cli PRIVATE ids4c::db Boost::program_options Boost::filesystem Boost::system)
     target_compile_features(ids4c_cli PRIVATE cxx_std_17)
+    target_include_directories(ids4c_cli PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     set_target_properties(ids4c_cli PROPERTIES
         OUTPUT_NAME "ids4c-cli"
         VS_DEBUGGER_WORKING_DIRECTORY "$<TARGET_FILE_DIR:ids4c_cli>"
@@ -121,6 +147,7 @@ if(IDS4C_BUILD_CLI)
     if(WIN32)
         ids4c_add_windows_version(ids4c_cli "ids4c-cli.exe" "ids4c command-line interface" VFT_APP)
     endif()
+
 endif()
 
 include(CTest)
@@ -176,11 +203,23 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY "${IDS4C_TEST_DATA_DIR}"
     )
 
+    add_executable(ids4c_overlay_tests tests/overlay_tests.cpp)
+    target_link_libraries(ids4c_overlay_tests PRIVATE ids4c::db)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/overlay-data/db")
+    add_test(NAME ids4c_overlay_tests COMMAND ids4c_overlay_tests)
+    set_tests_properties(ids4c_overlay_tests PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/overlay-data"
+    )
+
     if(IDS4C_BUILD_CLI)
         add_test(NAME ids4c_cli_version COMMAND ids4c_cli --version)
         set_tests_properties(ids4c_cli_version PROPERTIES
             PASS_REGULAR_EXPRESSION "ids4c-cli ${PROJECT_VERSION}"
         )
+        add_test(NAME ids4c_cli_normalize
+            COMMAND "${CMAKE_COMMAND}" "-DCLI=$<TARGET_FILE:ids4c_cli>"
+                "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests/cli-normalize"
+                -P "${PROJECT_SOURCE_DIR}/tests/cli_normalize_test.cmake")
     endif()
 endif()
 
@@ -194,6 +233,7 @@ if(IDS4C_BUILD_PYTHON)
     add_library(ids4c::python ALIAS ids4c_python)
     target_link_libraries(ids4c_python PRIVATE ids4c::core ids4c::db)
     target_compile_features(ids4c_python PRIVATE cxx_std_17)
+    target_include_directories(ids4c_python PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_compile_options(ids4c_python
         PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra>
@@ -231,6 +271,8 @@ if(IDS4C_BUILD_GUI)
     target_include_directories(ids4c_ui
         PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/toml11>
+        PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
     )
     target_compile_options(ids4c_ui
         PRIVATE
@@ -250,40 +292,5 @@ if(IDS4C_BUILD_GUI)
         set_target_properties(ids4c PROPERTIES WIN32_EXECUTABLE TRUE)
         ids4c_add_windows_version(ids4c "ids4c.exe" "ids4c graphical interface" VFT_APP)
     endif()
+
 endif()
-
-include(GNUInstallDirs)
-set(IDS4C_INSTALL_DOCDIR "${CMAKE_INSTALL_DATADIR}/doc/${PROJECT_NAME}")
-
-install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/ids4c/version.h"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ids4c"
-)
-install(TARGETS ids4c_core ids4c_db ids4c_tinyxml2
-    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
-)
-
-if(IDS4C_BUILD_CLI)
-    install(TARGETS ids4c_cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-endif()
-
-if(IDS4C_BUILD_GUI)
-    install(TARGETS ids4c_ui ids4c
-        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
-    )
-endif()
-
-if(IDS4C_BUILD_PYTHON)
-    install(TARGETS ids4c_python
-        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-        RUNTIME DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    )
-endif()
-
-install(FILES README.md README.zh-CN.md CHANGELOG.md LICENSE NOTICE DESTINATION "${IDS4C_INSTALL_DOCDIR}")
-install(DIRECTORY docs/ DESTINATION "${IDS4C_INSTALL_DOCDIR}/docs")

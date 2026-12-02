@@ -195,7 +195,7 @@ public:
     const std::string& GetName() const;
     bool               operator==(const IDSVariable& variable) const;
 };
-typedef enum { SEARCH_EXPRESSION_ALL, SEARCH_EXPRESSION_ANY, SEARCH_EXPRESSION_EXCEPT } SearchExpressionMode;
+typedef enum { SEARCH_EXPRESSION_ALL, SEARCH_EXPRESSION_ANY, SEARCH_EXPRESSION_EXCEPT, SEARCH_EXPRESSION_MATCH_ALL } SearchExpressionMode;
 
 /**
  * @brief <search=...>、<any=...> 和 <except=...> 表达式。

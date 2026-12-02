@@ -4,6 +4,10 @@
 
 This document describes the query, fuzzy-matching, and preprocessing syntax provided by ids4c on top of ordinary IDS. These forms are primarily query syntax and should not be used as a general-purpose persistence format for upstream IDS data.
 
+For 0.5.0, consult the [IDS equivalence reference](equal.md) (Chinese) for the directions and conditions of structural rewrites; older equations below are not unconditional.
+
+`<all=ids1,ids2>` requires the same candidate to satisfy every term; it can be nested and combined with `<except=...>`. Stroke-sequence queries support `*` (multiple stroke letters or one compound stroke glyph) and `%` (a sequence of stroke characters). These wildcards are not valid database definitions.
+
 For ordinary IDS operators and Bai-style IDS syntax, see:
 
 - [NightFurySL2001/bai-ids](https://github.com/NightFurySL2001/bai-ids)

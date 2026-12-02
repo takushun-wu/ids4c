@@ -2,6 +2,8 @@
 
 [English](cli.md)
 
+0.5.0 增加 `--normalize IDS`，支持 `--normalize-equivalence`、`--find-root`、`--output-hv-extracted`、`--max-results` 和 `--unresolved-operation`。`--progress` 报告查询进度，`--rebuild-all-caches` 重建派生缓存；完整参数以 `ids4c-cli --help` 为准。
+
 本文说明 ids4c-cli 的命令行参数。项目构建、运行时数据库位置和数据来源请参阅根目录 README。
 
 ## 基本格式

@@ -2,6 +2,8 @@
 
 [中文](cli-zh.md)
 
+Version 0.5.0 adds `--normalize IDS` with `--normalize-equivalence`, `--find-root`, `--output-hv-extracted`, `--max-results`, and `--unresolved-operation`. Use `--progress` for query progress and `--rebuild-all-caches` to rebuild derived caches. See `ids4c-cli --help` for the complete option list.
+
 This document describes the command-line options of ids4c-cli. For building, runtime database locations, and data sources, see the root README.
 
 ## Basic forms

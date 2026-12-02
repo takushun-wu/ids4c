@@ -386,6 +386,14 @@ int main(int argc, char** argv) {
     options.add_options()("help,h", "Show this help message.")("version,V", "Show version and copyright.")(
         "database,d", po::value<std::string>(),
         "SQLite database name, without .sqlite.")("query,q", po::value<std::string>(), "Run an IDS query.")(
+        "normalize", po::value<std::string>(), "Normalize an IDS expression.")(
+        "normalize-equivalence", po::value<std::string>()->default_value("strict"),
+        "Normalization equivalence: strict, ignore_unique, ignore_suffix, or ignore_ivs.")(
+        "find-root", "Include the root glyph when normalizing.")(
+        "output-hv-extracted", "Output normalized HV arrangements as ▤/▥.")(
+        "max-results", po::value<long long>()->default_value(1), "Maximum normalization results (positive integer).")(
+        "unresolved-operation", po::value<std::string>()->default_value("keep"),
+        "Unresolved normalization operations: keep or drop.")(
         "import,i", po::value<std::string>(), "Import an IDS source file into db/DATABASE.sqlite.")(
         "import-private,p", po::value<std::string>(), "Add or update private IDS entries in an existing database.")(
         "reimport-private", po::value<std::string>(), "Replace all private IDS entries in an existing database.")(
@@ -402,7 +410,20 @@ int main(int argc, char** argv) {
         "Locale suffix fallback order; use > for fallback and = for same-level suffixes, for example C=G>.=H.")(
         "disable-same-ids-exclusion", "Allow same-IDS variants marked with {glyph} to match each other.")(
         "no-match-paths", "Do not calculate match paths in detailed output.")(
-        "profile", "Print query-stage timings and candidate counts to stderr.")("result-filter",
+        "no-query-plan", "Disable query-side layout precompilation for comparison.")(
+        "no-component-views", "Disable component view caching for comparison.")(
+        "no-component-index", "Disable direct component index filtering for comparison.")(
+        "early-search-stroke-prune", "Enable experimental early stroke pruning for fixed multi-component search.")(
+        "no-search-presence-prefilter", "Skip per-term presence scans; final multi-term matching remains enabled.")(
+        "progress", "Report query stage and progress to stderr.")(
+        "search-view-index", "Build experimental in-memory view coverage diagnostics (no additional filtering).")(
+        "no-search-cache", "Disable search plan and state caches for comparison.")(
+        "search-cache", "Enable experimental search plan and state caches (default: off).")(
+        "no-prepared-views", "Disable ahead-of-time candidate view matching for comparison.")(
+        "rebuild-all-caches", "Rebuild and persist all derived caches for the selected IDS database.")(
+        "prepare-component-views", "Prepare/load persistent candidate views before timing the query (default).")(
+        "profile", "Print query-stage timings and candidate counts to stderr.")(
+        "profile-verbose", "Print detailed query-plan fallback diagnostics to stderr.")("result-filter",
         po::value<std::string>()->default_value("all"),
         "all, ignore-lc-suffix, ignore-other-locales-base-only, or ignore-other-locales-keep-ivs.")("glyph-domain",
         po::value<std::string>()->default_value("all"), "Glyph domain: all, unicode, private, or abstract.")(
@@ -419,6 +440,7 @@ int main(int argc, char** argv) {
         po::store(po::parse_command_line(argc, argv, options), values);
         if(values.count("help") != 0) {
             std::cout << "Query:   ids4c-cli --database NAME --query IDS [options]" << std::endl;
+            std::cout << "Normalize: ids4c-cli --database NAME --normalize IDS [options]" << std::endl;
             std::cout << "Inspect: ids4c-cli --database NAME --inspect GLYPH" << std::endl;
             std::cout << "Import: ids4c-cli --database NAME --import SOURCE [--format default|yibai]" << std::endl;
             std::cout << "Private: ids4c-cli --database NAME --import-private SOURCE [--format default|yibai]"
@@ -442,13 +464,15 @@ int main(int argc, char** argv) {
     }
 
     const bool hasQuery           = values.count("query") != 0;
+    const bool hasNormalize       = values.count("normalize") != 0;
     const bool hasInspect         = values.count("inspect") != 0;
     const bool hasImport          = values.count("import") != 0;
     const bool hasPrivateImport   = values.count("import-private") != 0;
     const bool hasPrivateReimport = values.count("reimport-private") != 0;
     const bool hasIWDSImport      = values.count("import-iwds") != 0;
-    const int operationCount = static_cast<int>(hasQuery) + static_cast<int>(hasInspect) + static_cast<int>(hasImport) +
-        static_cast<int>(hasPrivateImport) + static_cast<int>(hasPrivateReimport) + static_cast<int>(hasIWDSImport);
+    const bool hasRebuild = values.count("rebuild-all-caches") != 0;
+    const int operationCount = static_cast<int>(hasQuery) + static_cast<int>(hasNormalize) + static_cast<int>(hasInspect) + static_cast<int>(hasImport) +
+        static_cast<int>(hasPrivateImport) + static_cast<int>(hasPrivateReimport) + static_cast<int>(hasIWDSImport) + static_cast<int>(hasRebuild);
     if(operationCount != 1 || (!hasIWDSImport && values.count("database") == 0)) {
         std::cerr << "Specify exactly one operation, and use --database except for --import-iwds." << std::endl;
         return 2;
@@ -597,8 +621,19 @@ int main(int argc, char** argv) {
         return 3;
     }
 
+    if(hasRebuild) {
+        if(!database.RebuildAllCaches(queryOptions,[](IDSimportStage stage) {
+            std::cerr << "[cache] " << IDSImportStageName(stage) << std::endl;
+        })) {
+            std::cerr << database.GetLastError() << std::endl;
+            return 3;
+        }
+        std::cout << "Rebuilt all IDS database caches." << std::endl;
+        return 0;
+    }
     IDSParseError parseError;
-    IDSOwner      query = ParseIDSOwned(values["query"].as<std::string>(), &parseError);
+    const std::string inputExpression = values[hasNormalize ? "normalize" : "query"].as<std::string>();
+    IDSOwner      query = ParseIDSOwned(inputExpression, &parseError);
     if(query == nullptr) {
         std::cerr << "Illegal query expression";
         if(!parseError.message.empty()) {
@@ -621,9 +656,82 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    const bool profileEnabled = values.count("profile") != 0;
+    if(hasNormalize) {
+        IDSNormalizeOptions normalizeOptions;
+        const std::string equivalence = values["normalize-equivalence"].as<std::string>();
+        if(equivalence == "ignore_unique") normalizeOptions.equivalence = IDSNormalizeEquivalence::IgnoreUnique;
+        else if(equivalence == "ignore_suffix") normalizeOptions.equivalence = IDSNormalizeEquivalence::IgnoreSuffix;
+        else if(equivalence == "ignore_ivs") normalizeOptions.equivalence = IDSNormalizeEquivalence::IgnoreIVS;
+        else if(equivalence != "strict") {
+            std::cerr << "Invalid --normalize-equivalence value: " << equivalence << std::endl;
+            return 2;
+        }
+        const long long limit = values["max-results"].as<long long>();
+        if(limit <= 0 || static_cast<unsigned long long>(limit) > std::numeric_limits<size_t>::max()) {
+            std::cerr << "--max-results must be a positive integer." << std::endl;
+            return 2;
+        }
+        const std::string unresolved = values["unresolved-operation"].as<std::string>();
+        if(unresolved == "drop") normalizeOptions.unresolvedOperation = IDSUnresolvedOperation::Drop;
+        else if(unresolved != "keep") {
+            std::cerr << "Invalid --unresolved-operation value: " << unresolved << std::endl;
+            return 2;
+        }
+        normalizeOptions.findRoot = values.count("find-root") != 0;
+        normalizeOptions.outputHVExtracted = values.count("output-hv-extracted") != 0;
+        normalizeOptions.maxResults = static_cast<size_t>(limit);
+        const IDSNormalizeResult normalized = database.NormalizeIDS(query.get(), normalizeOptions);
+        if(outputFormat == CLIOutputFormat::JSON) {
+            std::cout << "{\"input\":" << JsonString(inputExpression, escapeJsonUnicode) << ",\"candidates\":[";
+            for(size_t index = 0; index < normalized.candidates.size(); ++index) {
+                if(index != 0) std::cout << ',';
+                std::cout << JsonString(normalized.candidates[index]->toString(), escapeJsonUnicode);
+            }
+            std::cout << "],\"complete\":" << (normalized.complete ? "true" : "false") << "}" << std::endl;
+        } else {
+            const bool delimited = outputFormat == CLIOutputFormat::CSV || outputFormat == CLIOutputFormat::TSV;
+            if(delimited) std::cout << "candidate" << std::endl;
+            for(const auto& candidate: normalized.candidates) {
+                const std::string text = candidate->toString();
+                std::cout << (delimited ? DelimitedValue(text, outputFormat == CLIOutputFormat::TSV ? '\t' : ',') : text)
+                          << std::endl;
+            }
+            if(!normalized.complete) std::cerr << "Normalization results may be incomplete." << std::endl;
+        }
+        return 0;
+    }
+
+    const bool profileEnabled = values.count("profile") != 0 || values.count("profile-verbose") != 0;
+    queryOptions.precompileQueryPlan = values.count("no-query-plan") == 0;
+    queryOptions.cacheComponentViews = values.count("no-component-views") == 0;
+    queryOptions.prepareStructureViews = values.count("no-prepared-views") == 0;
+    queryOptions.useComponentIndex = values.count("no-component-index") == 0;
+    queryOptions.earlySearchStrokePrune = values.count("early-search-stroke-prune") != 0;
+    queryOptions.useSearchPresencePrefilter = values.count("no-search-presence-prefilter") == 0;
+    if(values.count("progress")) {
+        queryOptions.progress = [lastStage=std::string(),lastPercent=-1](const std::string& stage,size_t done,size_t total) mutable {
+            const int percent=total ? static_cast<int>(100.0*done/total) : -1;
+            if(stage==lastStage && (percent<0 || percent/10==lastPercent/10)) return;
+            lastStage=stage; lastPercent=percent;
+            std::cerr << "[query] " << stage;
+            if(total) std::cerr << " " << percent << "% (" << done << "/" << total << ")";
+            std::cerr << std::endl;
+        };
+    }
+    queryOptions.useSearchViewIndex = values.count("search-view-index") != 0;
+    if(values.count("search-cache") && values.count("no-search-cache")) {
+        std::cerr << "Use either --search-cache or --no-search-cache, not both." << std::endl;
+        return 2;
+    }
+    queryOptions.cacheSearchStates = values.count("search-cache") != 0;
     IDSQueryProfile profile;
+    profile.verbose = values.count("profile-verbose") != 0;
     if(profileEnabled) queryOptions.profile = &profile;
+    const bool cacheReady = values.count("prepare-component-views")
+        ? database.PreparePersistentComponentViewCache(queryOptions)
+        : database.PreparePersistentComponentViewCache(query.get(),queryOptions);
+    if(!cacheReady)
+        std::cerr << "[cache] " << database.GetLastError() << " Using in-memory views." << std::endl;
     const auto pipelineStarted = std::chrono::steady_clock::now();
     const std::vector<std::string> equivalentQueries = database.GetEquivalentQueries(query.get());
     const auto syntaxEnded = std::chrono::steady_clock::now();
@@ -691,13 +799,54 @@ int main(int argc, char** argv) {
                   << " result_filter=" << milliseconds(profile.resultFilterUs)
                   << " detail_syntax=" << milliseconds(profile.detailSyntaxUs)
                   << " detail_build=" << milliseconds(profile.detailBuildUs) << '\n'
+                  << "[profile] query_plan build_ms=" << milliseconds(profile.queryPlanBuildUs)
+                  << " entries=" << profile.queryPlanEntries << " views=" << profile.queryPlanViews
+                  << " hits=" << profile.queryPlanHits << " fallbacks=" << profile.queryPlanFallbacks << '\n'
+                  << "[profile] component_views entries=" << profile.componentViewEntries
+                  << " views=" << profile.componentViewViews << " hits=" << profile.componentViewHits
+                  << " misses=" << profile.componentViewMisses << " fallbacks=" << profile.componentViewFallbacks << '\n'
+                  << "[profile] component_rewrites entries=" << profile.componentViewRootEntries
+                  << " views=" << profile.componentViewRootViews << " hits=" << profile.componentViewRootHits << '\n'
+                  << "[profile] prepared_views build_ms=" << milliseconds(profile.preparedViewsBuildUs)
+                  << " load_ms=" << milliseconds(profile.preparedViewsLoadUs)
+                  << " save_ms=" << milliseconds(profile.preparedViewsSaveUs)
+                  << " loaded=" << profile.preparedViewsLoaded
+                  << " entries=" << profile.preparedViewEntries << " incomplete=" << profile.preparedViewIncomplete
+                  << " evaluated=" << profile.preparedMatches << " fallbacks=" << profile.preparedFallbacks
+                  << " database_write_attempts=" << profile.databaseWriteAttempts << '\n'
+                  << "[profile] prepared_fallbacks missing=" << profile.preparedMissingEntries
+                  << " incomplete=" << profile.preparedIncompleteFallbacks
+                  << " raw=" << profile.preparedMissingRaw << " origin=" << profile.preparedMissingOrigin
+                  << " side=" << profile.preparedMissingSide << " other=" << profile.preparedMissingOther
+                  << " context_skips=" << profile.preparedContextSkips << '\n'
+                  << "[profile] fixed_glyph_memo hits=" << profile.fixedGlyphMemoHits
+                  << " misses=" << profile.fixedGlyphMemoMisses << '\n'
                   << "[profile] counts equivalent=" << profile.equivalentQueries
                   << " index_used=" << profile.indexedPasses << '/' << profile.indexAttempts
                   << " indexed_candidates=" << profile.indexedCandidates
                   << " visited_glyphs=" << profile.visitedGlyphs
                   << " evaluated_glyphs=" << profile.evaluatedGlyphs
                   << " entry_match_attempts=" << profile.entryMatchAttempts
+                  << " early_stroke_pruned=" << profile.earlyStrokePrunedEntries
+                  << " search_prefilter_attempts=" << profile.searchTermPrefilterAttempts
+                  << " search_presence_checks=" << profile.searchTermPresenceChecks
+                  << " search_prefilter_rejects=" << profile.searchTermPrefilterRejects
+                  << " recursive_search_calls=" << profile.recursiveSearchCalls
+                  << " recursive_match_calls=" << profile.recursiveMatchCalls
                   << " detailed_glyphs=" << profile.detailedGlyphs << std::endl;
+        for(const auto& diagnostic: profile.indexDiagnostics)
+            std::cerr << "[profile] index_term " << diagnostic << std::endl;
+        if(profile.verbose) {
+            const char* names[] = {"structure", "full", "corner", "vertical", "three-sided", "overlay"};
+            for(size_t i=0; i<6; ++i)
+                std::cerr << "[profile-verbose] layout " << names[i] << " hits=" << profile.queryLayoutHits[i]
+                          << " fallbacks=" << profile.queryLayoutFallbacks[i] << '\n';
+            std::cerr << "[profile-verbose] fallback_reason no_useful_plan=" << profile.queryPlanNoUseful
+                      << " active_context=" << profile.queryPlanContext << " missing_entry=" << profile.queryPlanMissing
+                      << " incomplete_entry=" << profile.queryPlanIncomplete << '\n';
+            for(const auto& diagnostic: profile.preparedProgramDiagnostics)
+                std::cerr << "[profile-verbose] prepared_program " << diagnostic << '\n';
+        }
     }
     return 0;
 }
